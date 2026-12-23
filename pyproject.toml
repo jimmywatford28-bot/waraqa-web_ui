@@ -47,7 +47,8 @@ Issues = "https://github.com/ieasybooks/waraqa/issues"
 
 [project.optional-dependencies]
 test = ["pytest"]
-dev = ["pytest", "ruff", "pymupdf>=1.24.14"]
+web = ["starlette", "uvicorn", "python-multipart"]
+dev = ["pytest", "ruff", "pymupdf>=1.24.14", "httpx", "waraqa[web]"]
 data = ["pyarrow", "rapidfuzz"]
 table-eval = [
     "reportlab==4.5.1; python_version < '3.11'",

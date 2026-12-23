@@ -4,6 +4,7 @@ waraqa book.pdf -o out/             whole book -> out/book.epub, book.docx, book
 waraqa book.pdf --workers 4         parallel multi-core whole-book conversion
 waraqa book.pdf --pages 1-20        some pages only
 waraqa line1.png line2.png          single text lines -> text
+waraqa web                          local web interface (needs the "web" extra)
 """
 
 from __future__ import annotations
@@ -17,10 +18,16 @@ from . import __version__
 from .book.export import DEFAULT_PAGE_SEPARATOR
 from .ocr import DEFAULT_VERSION, Waraqa
 
-LINE_HELP = "images of single text lines are read as lines; PDFs (or --page images) are converted as books"
+LINE_HELP = (
+    "images of single text lines are read as lines; PDFs (or --page images) are converted as books. "
+    "Run 'waraqa web' for the local web interface."
+)
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "web":
+        return _web(argv[1:])
     parser = argparse.ArgumentParser(
         prog="waraqa",
         description="Arabic OCR for modern and classical (turath) text lines, pages, and whole books.",
@@ -66,6 +73,17 @@ def main(argv: list[str] | None = None) -> int:
     for path, text in zip(args.inputs, texts):
         print(text if len(args.inputs) == 1 else f"{path}\t{text}")
     return 0
+
+
+def _web(argv: list[str]) -> int:
+    try:
+        from .web.app import main as web_main
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("starlette", "uvicorn"):
+            raise
+        print('The web interface needs extra packages: pip install "waraqa[web]"', file=sys.stderr)
+        return 1
+    return web_main(argv)
 
 
 def _load_line_reader(args: argparse.Namespace) -> Waraqa:

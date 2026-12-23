@@ -65,6 +65,23 @@ waraqa line.png
 
 Useful flags: `--pages 1-20`, `--title "عنوان الكتاب"`, `--page-breaks`, `--page-separator "--- ص {page} ---"`, `--version v1-int8` (14 MB edge model).
 
+### Web interface
+
+```bash
+pip install "waraqa[web]"      # from a checkout: pip install -e ".[web]"
+waraqa web --open              # http://127.0.0.1:7860
+```
+
+A local page, in English and Arabic, for everything above: drop in PDFs, page images or line images, follow the run
+page by page, compare each scan with its text and line roles (*matn*, *sharh*, footnotes, ...), and download any
+output or a ZIP. Finished pages are saved as they are read, so a run can be paused and resumed, also after closing
+the app.
+
+- Uploads and results are kept in `~/.waraqa/web` (change with `--data`) until you delete the run.
+- Offline use: `--model-dir DIR`, with the same `models/` and `book/` files as the command line.
+- There is no login. The app only listens on your own computer unless you change `--host`.
+- The same actions are available over HTTP; see **Parse config → API** in the page.
+
 ### Python
 
 ```python
