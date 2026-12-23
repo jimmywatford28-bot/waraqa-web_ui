@@ -4,6 +4,7 @@ const ACTIVE = ["queued", "running"];
 const ROLE_COLORS = {body: "#0f766e", matn: "#b45309", sharh: "#0369a1", marginalia: "#7c3aed", heading: "#be123c", header: "#64748b", pagenum: "#64748b", footnote: "#4d7c0f", poetry: "#c026d3", caption: "#0891b2", table: "#1d4ed8", figure_text: "#78716c", code: "#334155", other: "#94a3b8"};
 const OUT_OF_FLOW = ["header", "pagenum", "figure_text", "other"];
 const EXCLUDE = ["exclude_headers", "exclude_headings", "exclude_footnotes", "exclude_marginalia"];
+const CHOOSABLE = ["body", "heading", "footnote", "marginalia", "header", "pagenum", "matn", "sharh", "caption", "other"];
 const desktop = window.waraqaDesktop;  // only in the desktop app: folder dialogs
 const DEFAULTS = {version: "v1", workers: 1, english: true, threshold: 0.3, crop: true, split: true};
 
@@ -55,7 +56,9 @@ function showExport() {
     for (const id of EXCLUDE) $(id).checked = applied[id];
     $("pageBreaks").checked = applied.page_breaks; $("separator").value = applied.page_separator;
   }
-  const changed = finished && JSON.stringify(exportChoices()) !== JSON.stringify(applied);
+  const edited = finished && job.docs.some((d) => d.edited);  // line types corrected since the files were made
+  const changed = edited || (finished && JSON.stringify(exportChoices()) !== JSON.stringify(applied));
+  if (edited) $("jobMessage").textContent = t("edited");
   const open = tab === "files" && book && (finished || updating);
   $("exportButton").hidden = !book || !finished || tab === "files";
   $("exportPanel").hidden = !open;
@@ -252,7 +255,7 @@ function showJob() {
   });
   // Only redraw when the shown content can have changed, so scrolling and selection survive the polling.
   const key = [job.id, docIndex, tab, pageId, doc.files.map((f) => f.size), lines ? doc.completed_pages : "", doc.pages.length > 0, active, doc.folder, JSON.stringify(EXCLUDE.map((k) => job.settings[k]))].join("|");
-  if (key !== paneKey) { paneKey = key; showPane(doc, lines); }
+  if (key !== paneKey) { paneKey = key; return showPane(doc, lines); }
 }
 
 // ---------------------------------------------------------------- results
@@ -265,7 +268,7 @@ async function showPane(doc, lines) {
     if (tab === "files") content = outputList(doc, base);
     else if (!doc.pages.length) content = empty(t("waiting"));
     else if (lines) content = await lineResults(doc, base);
-    else if (tab === "page") content = pageId === "all" ? empty(t("choosePage")) : pageView(await getJSON(`${base}/pages/${pageId}.json`), `${base}/pages/${pageId}.jpg`);
+    else if (tab === "page") content = pageId === "all" ? empty(t("choosePage")) : pageView(await getJSON(`${base}/pages/${pageId}.json`), `${base}/pages/${pageId}`);
     else {
       const whole = pageId === "all", ready = !whole || doc.files.some((f) => f.name === "book.md");
       const version = `?${EXCLUDE.map((k) => +!!job.settings[k]).join("")}`;  // reload when the exports change
@@ -308,16 +311,37 @@ async function lineResults(doc, base) {
       el("div", {}, el("img", {src: `${base}/pages/${r.id}.jpg`, alt: r.file, loading: "lazy"}), el("div", {className: "note", textContent: r.file, dir: "auto"})),
       el("div", {}, el("p", {textContent: r.text || "—"}), el("div", {className: "note", textContent: `${t("confidence")}: ${Math.round(r.confidence * 100)}%`})))));
 }
-function pageView(page, picture) {
+function pageView(page, path) {
   const svgNode = (name, attrs) => { const n = document.createElementNS("http://www.w3.org/2000/svg", name); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
   const rectOf = ([x0, y0, x1, y1]) => ({x: x0, y: y0, width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0)});
   const svg = svgNode("svg", {viewBox: `0 0 ${page.width} ${page.height}`, preserveAspectRatio: "none"});
   const leftOut = [...OUT_OF_FLOW, ...EXCLUDE.filter((k) => job.settings[k]).map((k) => ({exclude_headers: "header", exclude_headings: "heading", exclude_footnotes: "footnote", exclude_marginalia: "marginalia"})[k])];
   const inOrder = [...new Set([...page.order, ...page.lines.keys()])];
-  const boxes = new Map(), rows = new Map(), used = new Set();
-  const select = (i, from) => {
-    for (const map of [boxes, rows]) for (const [k, n] of map) n.classList.toggle("on", k === i);
+  const boxes = new Map(), rows = new Map(), used = new Set(), fixed = new Set(page.fixed);
+  let chosen = new Set(), last = null;
+  // Click selects a line, Ctrl or ⌘ adds one, Shift adds a range.
+  const select = (i, from, e = {}) => {
+    if (e.shiftKey && last !== null) {
+      const [a, b] = [inOrder.indexOf(last), inOrder.indexOf(i)].sort((x, y) => x - y);
+      chosen = new Set(inOrder.slice(a, b + 1));
+    } else if (e.ctrlKey || e.metaKey) {
+      if (!chosen.delete(i)) chosen.add(i);
+      last = i;
+    } else { chosen = new Set([i]); last = i; }
+    for (const map of [boxes, rows]) for (const [k, n] of map) n.classList.toggle("on", chosen.has(k));
     (from === "scan" ? rows : boxes).get(i)?.scrollIntoView({block: "nearest", inline: "nearest"});
+  };
+  const menu = (i, from) => (e) => {
+    e.preventDefault();
+    if (!chosen.has(i)) select(i, from);
+    const lines = [...chosen], free = lines.filter((k) => !fixed.has(k));
+    const same = new Set(lines.map((k) => page.lines[k].role));
+    const back = free.filter((k) => k in page.detected);
+    const auto = new Set(back.map((k) => page.detected[k]));
+    showMenu(e, rows.get(i), free.length ? [
+      ...CHOOSABLE.map((role) => ({label: role === "other" ? t("notText") : t("roles")[role], color: ROLE_COLORS[role], checked: same.size === 1 && same.has(role), action: () => setRoles(path, free, role)})),
+      ...(back.length ? [{label: `${t("autoRole")}${auto.size === 1 ? ` (${t("roles")[[...auto][0]]})` : ""}`, action: () => setRoles(path, back, null)}] : []),
+    ] : [], lines.length > 1 ? t("linesType")(lines.length) : t("lineType"));
   };
   for (const a of page.assets) svg.append(svgNode("rect", {...rectOf(a.box), class: "asset", style: `--role:${ROLE_COLORS.table}`}));
   for (const i of inOrder) {
@@ -326,12 +350,13 @@ function pageView(page, picture) {
     const rect = svgNode("rect", {...rectOf(line.box), style: color});
     rect.append(svgNode("title", {}));
     rect.firstChild.textContent = t("roles")[line.role];
-    rect.onclick = () => select(i, "scan");
+    rect.onclick = (e) => select(i, "scan", e);
+    rect.oncontextmenu = menu(i, "scan");
     svg.append(rect); boxes.set(i, rect);
-    rows.set(i, el("button", {type: "button", className: "line" + (leftOut.includes(line.role) ? " muted" : ""), style: color, onclick: () => select(i, "list")},
-      el("span", {className: "role", textContent: t("roles")[line.role]}), el("span", {className: "text", textContent: line.text || "—"})));
+    rows.set(i, el("button", {type: "button", "data-line": i, className: "line" + (leftOut.includes(line.role) ? " muted" : ""), style: color, onclick: (e) => select(i, "list", e), oncontextmenu: menu(i, "list")},
+      el("span", {className: "role", textContent: t("roles")[line.role] + (i in page.detected ? ` · ${t("corrected")}` : "")}), el("span", {className: "text", textContent: line.text || "—"})));
   }
-  const sheet = el("div", {className: "sheet" + (showBoxes ? "" : " plain")}, el("img", {src: picture, alt: t("page")}), svg);
+  const sheet = el("div", {className: "sheet" + (showBoxes ? "" : " plain")}, el("img", {src: `${path}.jpg`, alt: t("page")}), svg);
   const setZoom = (z) => { zoom = Math.min(4, Math.max(0.5, z)); sheet.style.width = `${zoom * 100}%`; percent.textContent = `${Math.round(zoom * 100)}%`; };
   const percent = el("span", {className: "note"});
   const toggle = el("input", {type: "checkbox", checked: showBoxes, onchange: (e) => { showBoxes = e.target.checked; sheet.classList.toggle("plain", !showBoxes); }});
@@ -340,8 +365,44 @@ function pageView(page, picture) {
   const text = () => inOrder.filter((i) => !leftOut.includes(page.lines[i].role)).map((i) => page.lines[i].text).join("\n");
   return el("div", {}, el("div", {className: "viewer"},
     el("div", {}, el("div", {className: "toolbar"}, button("−", () => setZoom(zoom - 0.25)), percent, button("+", () => setZoom(zoom + 0.25)), button(t("fit"), () => setZoom(1)), el("span", {className: "spacer"}), el("label", {className: "note"}, toggle, ` ${t("boxes")}`)), el("div", {className: "scan"}, sheet)),
-    el("div", {}, el("div", {className: "toolbar"}, copyButton(text)), el("div", {className: "lines"}, ...(rows.size ? rows.values() : [empty(t("noLines"))])))),
+    el("div", {}, el("div", {className: "toolbar"}, copyButton(text), el("span", {className: "note", textContent: t("roleHint")})), el("div", {className: "lines"}, ...(rows.size ? rows.values() : [empty(t("noLines"))])))),
     el("div", {className: "legend"}, ...[...used].map((r) => el("span", {}, el("i", {style: `--role:${ROLE_COLORS[r]}`}), t("roles")[r]))));
+}
+
+async function setRoles(path, lines, role) {
+  const id = job.id, doc = docIndex;
+  try {
+    await api(`${path}/roles`, {method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify(Object.fromEntries(lines.map((i) => [i, role])))});
+    note("");
+  } catch (e) { note(e.message); return; }
+  if (job?.id !== id) return;
+  job.docs[doc].edited = true;
+  const places = () => [...document.querySelectorAll(".scan, .lines")];
+  const at = places().map((n) => [n.scrollTop, n.scrollLeft]);
+  paneKey = "";
+  await showJob();
+  places().forEach((n, k) => { if (at[k]) [n.scrollTop, n.scrollLeft] = at[k]; });
+  places()[1]?.querySelector(`[data-line="${lines[0]}"]`)?.focus({preventScroll: true});
+}
+function showMenu(event, anchor, items, title) {
+  const box = $("menu"), before = document.activeElement;
+  const close = (refocus) => { box.hidden = true; box.replaceChildren(); if (refocus) before?.focus?.({preventScroll: true}); };
+  box.replaceChildren(el("div", {className: "menu-title", textContent: title}), ...(items.length ? items.map((item) =>
+    el("button", {type: "button", role: "menuitemradio", "aria-checked": !!item.checked, onclick: () => { close(true); item.action(); }},
+      el("i", {style: `--role:${item.color || "transparent"}`}), item.label)) : [el("div", {className: "note", textContent: t("fixedLine")})]));
+  box.hidden = false;
+  const from = anchor.getBoundingClientRect(), byKey = !event.clientX && !event.clientY;
+  const x = byKey ? from.left + 20 : event.clientX, y = byKey ? from.bottom : event.clientY;
+  box.style.left = `${Math.max(6, Math.min(x, innerWidth - box.offsetWidth - 6))}px`;
+  box.style.top = `${Math.max(6, Math.min(y, innerHeight - box.offsetHeight - 6))}px`;
+  const buttons = [...box.querySelectorAll("button")];
+  (buttons.find((b) => b.ariaChecked === "true") || buttons[0] || box).focus();
+  box.onkeydown = (e) => {
+    const step = {ArrowDown: 1, ArrowUp: -1}[e.key];
+    if (step && buttons.length) { e.preventDefault(); buttons[(buttons.indexOf(document.activeElement) + step + buttons.length) % buttons.length].focus(); }
+    if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); close(true); }
+  };
+  box.closeMenu = close;
 }
 
 // ---------------------------------------------------------------- events
@@ -373,6 +434,8 @@ document.addEventListener("drop", (e) => { e.preventDefault(); dropZone.classLis
 document.addEventListener("paste", (e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } });
 $("runButton").onclick = run;
 $("stopButton").onclick = () => jobAction("stop");
+addEventListener("pointerdown", (e) => { if (!$("menu").hidden && !$("menu").contains(e.target)) $("menu").closeMenu(); });
+for (const name of ["wheel", "resize", "blur"]) addEventListener(name, (e) => { if (!$("menu").hidden && !(e.target instanceof Node && $("menu").contains(e.target))) $("menu").closeMenu(); });
 $("exportButton").onclick = () => { tab = "files"; showJob(); };
 $("exportPanel").onsubmit = (e) => {
   e.preventDefault();
@@ -395,6 +458,7 @@ $("apiDocs").replaceChildren(...[
   ["POST", "/api/jobs/{job}/stop", "Pause after the pages being read now."],
   ["POST", "/api/jobs/{job}/resume", "Continue from the saved pages."],
   ["POST", "/api/jobs/{job}/export", "Make the exports again with other exclude_…, page_breaks or page_separator values."],
+  ["PATCH", "/api/jobs/{job}/docs/{n}/pages/{page}/roles", `Correct line types: {"3": "body"}, or null for the detected one. One of ${CHOOSABLE.join(", ")}. Then make the exports again.`],
   ["GET", "/api/jobs/{job}/docs/{n}/pages/{page}.json", "One page: lines, boxes, roles and order. Also .jpg, .html and .md."],
   ["GET", "/api/jobs/{job}/docs/{n}/files/{name}", "One output, for example book.epub."],
   ["GET", "/api/jobs/{job}/results.zip", "All outputs."],
