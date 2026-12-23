@@ -133,7 +133,11 @@ function openBook(id) {
   openJob(id);
   for (const f of treeFolders) if (f.books.some((b) => b.job === id)) f.node.open = true;
   showProject();
-  treeRows.get(id)?.button.scrollIntoView({block: "nearest"});
+  const tree = $("projectTree"), row = treeRows.get(id)?.button;
+  if (!row) return;  // scroll the tree only, never the whole page
+  const box = tree.getBoundingClientRect(), at = row.getBoundingClientRect();
+  if (at.top < box.top) tree.scrollTop -= box.top - at.top + 8;
+  else if (at.bottom > box.bottom) tree.scrollTop += at.bottom - box.bottom + 8;
 }
 function showProject() {
   const key = project.id + lang;
