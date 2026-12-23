@@ -3,8 +3,8 @@
 An Electron window around `waraqa web`. The installers contain the Python server (built with PyInstaller) and every
 model, so nothing else has to be installed or downloaded.
 
-The **Desktop app** workflow builds macOS (Apple silicon and Intel), Windows x64 and Linux x64 installers for each pull
-request that touches the app, and tests them by reading a real scan. Push a `desktop-v*` tag to publish a release.
+The **Desktop app** workflow builds Windows x64 and Linux x64 installers for each pull request that touches the
+app, and tests them by reading a real scan. There is no Mac build for now. Push a `desktop-v*` tag to publish a release.
 
 Build on your own computer, for its own system only (Python 3.12 and Node 22):
 

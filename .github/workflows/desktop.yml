@@ -1,6 +1,6 @@
 name: Desktop app
 
-# Installers for macOS, Windows and Linux, as artifacts of each run. Pushing a desktop-v* tag also publishes them.
+# Installers for Windows and Linux, as artifacts of each run. Pushing a desktop-v* tag also publishes them.
 on:
   push:
     tags: ["desktop-v*"]
@@ -38,8 +38,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: mac-arm64, os: macos-15, app: dist/mac-arm64/Waraqa.app/Contents/MacOS/Waraqa, resources: dist/mac-arm64/Waraqa.app/Contents/Resources}
-          - {name: mac-x64, os: macos-15-intel, app: dist/mac/Waraqa.app/Contents/MacOS/Waraqa, resources: dist/mac/Waraqa.app/Contents/Resources}
           - {name: windows-x64, os: windows-2022, app: dist/win-unpacked/Waraqa.exe, resources: dist/win-unpacked/resources}
           - {name: linux-x64, os: ubuntu-22.04, app: dist/linux-unpacked/waraqa, resources: dist/linux-unpacked/resources}
     name: ${{ matrix.name }}
@@ -96,7 +94,6 @@ jobs:
         with:
           name: Waraqa-${{ matrix.name }}
           path: |
-            desktop/dist/*.dmg
             desktop/dist/*.exe
             desktop/dist/*.zip
             desktop/dist/*.AppImage
@@ -118,4 +115,4 @@ jobs:
           path: installers
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" installers/* --repo "$GITHUB_REPOSITORY" --title "Waraqa desktop ${GITHUB_REF_NAME#desktop-v}" --latest=false --notes "Installers for macOS, Windows and Linux, with the OCR models included. They are not code-signed; see the README."
+        run: gh release create "$GITHUB_REF_NAME" installers/* --repo "$GITHUB_REPOSITORY" --title "Waraqa desktop ${GITHUB_REF_NAME#desktop-v}" --latest=false --notes "Installers for Windows and Linux, with the OCR models included. They are not code-signed; see the README."
