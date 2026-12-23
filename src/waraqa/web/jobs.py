@@ -14,6 +14,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
@@ -196,6 +197,34 @@ def output_name(title: str, name: str) -> str:
     return safe_title(title) + ("-searchable.pdf" if name == "searchable.pdf" else Path(name).suffix)
 
 
+def folder_path(value: object, key: str) -> Path | None:
+    """The full path of a folder typed or chosen by the user, or None when left empty."""
+    if not isinstance(value, str) or "\x00" in value:
+        raise BadRequest(f"invalid {key}")
+    if not (value := value.strip().strip('"')):
+        return None
+    try:
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise BadRequest(f"give the full path of the folder: {value}")
+        return path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise BadRequest(f"this folder cannot be used: {value}") from exc
+
+
+def check_folder(path: Path, *, create: bool) -> None:
+    """Refuse a folder that is not there or, when it is for results (``create``), cannot be made or written to."""
+    try:
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            raise BadRequest(f"folder not found: {path}")
+        if create and not os.access(path, os.W_OK):
+            raise BadRequest(f"files cannot be saved in this folder: {path}")
+    except OSError as exc:
+        raise BadRequest(f"this folder cannot be used: {path} ({exc.strerror})") from exc
+
+
 class JobStore:
     def __init__(self, root: Path, options: ModelOptions | None = None, output_dir: Path | None = None) -> None:
         self.root = root.expanduser().resolve() / "jobs"
@@ -210,6 +239,7 @@ class JobStore:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._stop: set[str] = set()
         self._queue: queue.Queue[str | None] = queue.Queue()
+        self._exports: deque[str] = deque()  # finished jobs to export again, ahead of the queue
         self._thread: threading.Thread | None = None
         self._cache: tuple[object, Any] | None = None
         self._not_offered: set[tuple[str, Path | None]] = set()
@@ -265,24 +295,10 @@ class JobStore:
             raise BadRequest("expected model_dir and output_dir")
         chosen = dict(self.folders)
         for key, value in raw.items():
-            if not isinstance(value, str) or "\x00" in value:
-                raise BadRequest(f"invalid {key}")
-            value = value.strip().strip('"')
-            if value:
-                path = Path(value).expanduser()
-                if not path.is_absolute():
-                    raise BadRequest(f"give the full path of the folder: {value}")
-                try:
-                    if key == "output_dir":
-                        path.mkdir(parents=True, exist_ok=True)
-                    if not path.is_dir():
-                        raise BadRequest(f"folder not found: {path}")
-                    if key == "output_dir" and not os.access(path, os.W_OK):
-                        raise BadRequest(f"files cannot be saved in this folder: {path}")
-                except OSError as exc:
-                    raise BadRequest(f"this folder cannot be used: {path} ({exc.strerror})") from exc
-                value = str(path.resolve())
-            chosen[key] = value
+            path = folder_path(value, key)
+            if path is not None:
+                check_folder(path, create=key == "output_dir")
+            chosen[key] = str(path or "")
         with self._lock:
             partial = self._folders_file.with_suffix(".tmp")
             partial.write_text(json.dumps(chosen, ensure_ascii=False), encoding="utf-8")
@@ -291,7 +307,8 @@ class JobStore:
 
     def _publish(self, job: dict[str, Any], k: int, doc: dict[str, Any]) -> None:
         """Copy the exports to the chosen output folder, in a folder of their own that is reused on updates."""
-        target = self.output_dir
+        # A project repeats the folders of its input; other jobs share one output folder.
+        target = Path(job["output_dir"]) if job.get("output_dir") else self.output_dir
         out = self.doc_dir(job["id"], k) / "out"
         wanted = [n for n in (*OUTPUT_ORDER, *LINE_OUTPUTS) if (out / n).is_file()]
         if target is None or not wanted:
@@ -303,6 +320,13 @@ class JobStore:
                 title = safe_title(doc["name"])
                 for n in itertools.count(1):
                     folder = target / (title if n == 1 else f"{title} ({n})")
+                    if job.get("output_dir"):
+                        # "a/book" may already be there for the PDFs of an input folder with that name.
+                        folder.mkdir(exist_ok=True)
+                        names = [output_name(doc["name"], name) for name in OUTPUT_ORDER]
+                        if not any((folder / name).exists() for name in (*names, "assets")):
+                            break
+                        continue
                     with contextlib.suppress(FileExistsError):
                         folder.mkdir()
                         break
@@ -340,32 +364,35 @@ class JobStore:
                 files.append(f"input/{k:04d}/{name}")
             together = settings.mode == "lines" or settings.combine
             groups = [files] if together else [[f] for f in files]
-            job = {
-                "id": job_id,
-                "created": time.time(),
-                "status": "queued",
-                "message": "",
-                "settings": asdict(settings),
-                "docs": [
-                    {
-                        "name": self._doc_name(group, settings, len(groups)),
-                        "files": group,
-                        "status": "queued",
-                        "error": "",
-                        "pages": [],
-                        "done": [],
-                    }
-                    for group in groups
-                ],
-            }
-            with self._lock:
-                self._jobs[job_id] = job
-                self._save(job)
+            docs = [(self._doc_name(group, settings, len(groups)), group) for group in groups]
+            self.add(job_id, docs, settings)
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)
             raise
         self._queue.put(job_id)
         return self.snapshot(job_id)
+
+    def add(self, job_id: str, docs: Sequence[tuple[str, list[str]]], settings: Settings, **extra: Any) -> None:
+        """Save a new job; ``docs``: (name, files), the files relative to the job's folder or with their full path."""
+        job = {
+            "id": job_id,
+            "created": time.time(),
+            "status": "queued",
+            "message": "",
+            "settings": asdict(settings),
+            "docs": [
+                {"name": name, "files": files, "status": "queued", "error": "", "pages": [], "done": []}
+                for name, files in docs
+            ],
+            **extra,
+        }
+        with self._lock:
+            self._save(job)
+            self._jobs[job_id] = job
+
+    def enqueue(self, job_ids: Sequence[str]) -> None:
+        for job_id in job_ids:
+            self._queue.put(job_id)
 
     @staticmethod
     def _doc_name(group: list[str], settings: Settings, groups: int) -> str:
@@ -383,7 +410,9 @@ class JobStore:
     def stop(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._get(job_id)
-            if job["status"] in ("queued", "running"):
+            if job["status"] == "queued" and not job.get("exporting"):
+                self._pause(job)
+            elif job["status"] in ("queued", "running"):
                 self._stop.add(job_id)
                 job["message"] = "stopping"
         return self.snapshot(job_id)
@@ -402,22 +431,54 @@ class JobStore:
         self._queue.put(job_id)
         return self.snapshot(job_id)
 
-    def export(self, job_id: str, raw: object) -> dict[str, Any]:
-        """Make the exports of a finished job again with other export settings, from the saved pages."""
+    @staticmethod
+    def check_export(raw: object) -> dict[str, Any]:
         if not isinstance(raw, dict) or not set(raw) <= set(EXPORT_SETTINGS):
             raise BadRequest(f"only these settings can change: {', '.join(EXPORT_SETTINGS)}")
+        Settings.parse(raw)
+        return raw
+
+    def export(self, job_id: str, raw: object) -> dict[str, Any]:
+        """Make the exports of a finished job again with other export settings, from the saved pages.
+
+        This does not wait for the queue, only for the page being read now.
+        """
+        raw = self.check_export(raw)
         with self._lock:
             job = self._get(job_id)
             if job["settings"]["mode"] != "book" or job["status"] not in ("complete", "completed_with_errors"):
                 raise BadRequest("only finished book jobs can be exported again")
             job["settings"] = asdict(Settings.parse({**job["settings"], **raw}))
             self._stop.discard(job_id)
-            job.update(status="queued", message="")
+            job.update(status="queued", message="", exporting=True)
             for doc in job["docs"]:
                 if doc["status"] == "complete":
                     doc.update(status="queued", error="")
             self._save(job)
-        self._queue.put(job_id)
+        self._exports.append(job_id)
+        self._queue.put(job_id)  # wakes the thread when it is idle
+        return self.snapshot(job_id)
+
+    def set_export(self, job_id: str, raw: object) -> None:
+        """Export settings for a job in any state: finished files are made again, others follow when they are read."""
+        raw = self.check_export(raw)
+        with self._lock:
+            job = self._get(job_id)
+            if job["status"] in ("complete", "completed_with_errors"):
+                self.export(job_id, raw)
+            else:
+                self._update(job, settings=asdict(Settings.parse({**job["settings"], **raw})))
+
+    def set_reviewed(self, job_id: str, raw: object) -> dict[str, Any]:
+        """Tick off a checked document. Corrections that are not in its files yet are added to them."""
+        if not isinstance(raw, dict) or set(raw) != {"reviewed"} or not isinstance(raw["reviewed"], bool):
+            raise BadRequest("expected reviewed: true or false")
+        with self._lock:
+            job = self._get(job_id)
+            self._update(job, reviewed=raw["reviewed"])
+            finished = job["status"] in ("complete", "completed_with_errors")
+            if raw["reviewed"] and finished and any(d.get("edited") for d in job["docs"]):
+                return self.export(job_id, {})
         return self.snapshot(job_id)
 
     def delete(self, job_id: str) -> None:
@@ -429,7 +490,8 @@ class JobStore:
 
     def list(self) -> list[dict[str, Any]]:
         with self._lock:
-            jobs = sorted(self._jobs.values(), key=lambda j: -j["created"])
+            single = (j for j in self._jobs.values() if not j.get("project"))
+            jobs = sorted(single, key=lambda j: -j["created"])
             return [
                 {
                     "id": j["id"],
@@ -441,6 +503,27 @@ class JobStore:
                     "total_pages": sum(len(d["pages"]) for d in j["docs"]),
                 }
                 for j in jobs
+            ]
+
+    def books(self, job_ids: Sequence[str]) -> Sequence[dict[str, Any]]:
+        """Short state of the jobs of a project, without their pages."""
+        with self._lock:
+            found = [self._jobs[i] for i in job_ids if i in self._jobs]
+            return [
+                {
+                    "job": j["id"],
+                    "path": j["path"],
+                    "status": "complete" if j.get("exporting") else j["status"],
+                    "stopping": j["id"] in self._stop,
+                    "completed_pages": len(d["done"]),
+                    "total_pages": len(d["pages"]),
+                    "reviewed": j["reviewed"],
+                    "edited": bool(d.get("edited")),
+                    "error": d["error"] or (j["message"] if j["status"] == "failed" else ""),
+                    "folder": d.get("folder", ""),
+                }
+                for j in found
+                for d in j["docs"][:1]
             ]
 
     def snapshot(self, job_id: str) -> dict[str, Any]:
@@ -530,22 +613,35 @@ class JobStore:
 
     def _loop(self) -> None:
         while (job_id := self._queue.get()) is not None:
+            self._run_exports()
+            self._attempt(job_id)
+
+    def _run_exports(self) -> None:
+        """Called between jobs and between pages: PDFium allows one thread only, so exports share this one."""
+        while self._exports:
+            self._attempt(self._exports.popleft())
+
+    def _attempt(self, job_id: str) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job["status"] != "queued":
+                return
+            if job_id in self._stop:
+                self._pause(job)
+                return
+        try:
+            self._run(job)
+        except Exception as exc:
+            log.exception("job %s failed", job_id)
             with self._lock:
-                job = self._jobs.get(job_id)
-                if job is None or job["status"] != "queued":
-                    continue
-                if job_id in self._stop:
-                    self._pause(job)
-                    continue
-            try:
-                self._run(job)
-            except Exception as exc:
-                log.exception("job %s failed", job_id)
-                with self._lock:
-                    for doc in job["docs"]:
-                        if doc["status"] in ("queued", "running"):
-                            doc["status"] = "paused"
-                    self._update(job, status="failed", message=str(exc) or type(exc).__name__)
+                for doc in job["docs"]:
+                    if doc["status"] in ("queued", "running"):
+                        doc["status"] = "paused"
+                self._update(job, status="failed", message=str(exc) or type(exc).__name__, exporting=False)
+                if isinstance(exc, ModelsUnavailable) and job.get("project"):  # the next books would fail as well
+                    for other in self._jobs.values():
+                        if other.get("project") == job["project"] and other["status"] == "queued":
+                            self._pause(other)
 
     def _pause(self, job: dict[str, Any]) -> None:
         with self._lock:
@@ -553,7 +649,7 @@ class JobStore:
             for doc in job["docs"]:
                 if doc["status"] in ("queued", "running"):
                     doc["status"] = "paused"
-            self._update(job, status="paused", message="")
+            self._update(job, status="paused", message="", exporting=False)
 
     def _models(self, job: dict[str, Any], settings: Settings, load: Callable[[dict[str, str | None]], Any]) -> Any:
         """Find or download the model files and load them; the last used models stay in memory."""
@@ -612,13 +708,16 @@ class JobStore:
         if states <= {"complete", "failed"}:
             self._stop.discard(job["id"])
             final = "complete" if "failed" not in states else "failed" if len(states) == 1 else "completed_with_errors"
-            self._update(job, status=final, message="")
+            self._update(job, status=final, message="", exporting=False)
         else:
             self._pause(job)
 
     def _read_book(self, job: dict[str, Any], k: int, doc: dict[str, Any], settings: Settings) -> None:
         work = self.doc_dir(job["id"], k) / "work"
         inputs = [self.root / job["id"] / f for f in doc["files"]]
+        for path in inputs:
+            if not path.is_file():
+                raise ValueError(f"{path} was moved or deleted. Put it back, then resume.")
         tasks = engine.plan(inputs, settings.page_list(), work)
         pages = [{"id": t.page_id, "source": Path(t.path).name, "number": t.number} for t in tasks]
         saved = [t.page_id for t in tasks if engine.checkpoint(work, t.page_id).is_file()]
@@ -630,6 +729,7 @@ class JobStore:
                 self._save(job)
 
         def stopping() -> bool:
+            self._run_exports()
             return job["id"] in self._stop
 
         def load(files: dict[str, str | None]) -> Any:
@@ -651,17 +751,19 @@ class JobStore:
         finally:
             finished = [p["id"] for p in pages if p["id"] in set(doc["done"])]
             if finished:  # also after a pause or an error, so finished pages can be downloaded
-                self._update(job, doc, edited=False)  # a role changed from here on waits for the next export
-                engine.assemble(
-                    work,
-                    self.doc_dir(job["id"], k) / "out",
-                    finished,
-                    doc["name"],
-                    page_breaks=settings.page_breaks,
-                    separator=settings.page_separator,
-                    exclude=settings.excluded_roles,
-                    roles=self.roles(job["id"], k),
-                )
+                current = None
+                while current != (current := Settings(**job["settings"])):  # it can change while the files are made
+                    self._update(job, doc, edited=False)  # a role changed from here on waits for the next export
+                    engine.assemble(
+                        work,
+                        self.doc_dir(job["id"], k) / "out",
+                        finished,
+                        doc["name"],
+                        page_breaks=current.page_breaks,
+                        separator=current.page_separator,
+                        exclude=current.excluded_roles,
+                        roles=self.roles(job["id"], k),
+                    )
         self._update(job, doc, status="complete" if len(finished) == len(pages) else "paused")
 
     def _read_lines(self, job: dict[str, Any], k: int, doc: dict[str, Any], settings: Settings) -> None:

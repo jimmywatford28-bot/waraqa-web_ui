@@ -1,6 +1,6 @@
 name: Desktop app
 
-# Installers for Windows and Linux, as artifacts of each run. Pushing a desktop-v* tag also publishes them.
+# Installers for Linux, as artifacts of each run. Pushing a desktop-v* tag also publishes them.
 on:
   push:
     tags: ["desktop-v*"]
@@ -38,7 +38,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: windows-x64, os: windows-2022, app: dist/win-unpacked/Waraqa.exe, resources: dist/win-unpacked/resources}
+          # Paused until the batch projects are tested on Linux. Remove the "#" to build for Windows again.
+          # - {name: windows-x64, os: windows-2022, app: dist/win-unpacked/Waraqa.exe, resources: dist/win-unpacked/resources}
           - {name: linux-x64, os: ubuntu-22.04, app: dist/linux-unpacked/waraqa, resources: dist/linux-unpacked/resources}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -118,7 +119,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Waraqa desktop ${GITHUB_REF_NAME#desktop-v}" --latest=false --notes "Installers for Windows and Linux, with the OCR models included. They are not code-signed; see the README."
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Waraqa desktop ${GITHUB_REF_NAME#desktop-v}" --latest=false --notes "Installers with the OCR models included. They are not code-signed; see the README."
           published=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
           for file in installers/*; do
             grep -qxF "$(basename "$file")" <<< "$published" || gh release upload "$GITHUB_REF_NAME" "$file" --repo "$GITHUB_REPOSITORY"
