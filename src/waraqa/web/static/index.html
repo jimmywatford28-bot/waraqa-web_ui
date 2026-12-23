@@ -33,8 +33,14 @@
             <button type="button" class="btn" id="resumeProject"></button>
             <button type="button" class="btn" id="openOutput" data-i18n="openOutput"></button>
           </div>
+          <div id="findOriginals" class="find" hidden>
+            <p id="missingNote"></p>
+            <div class="folder"><input id="originals_dir" type="text" dir="ltr" autocomplete="off" spellcheck="false" data-i18n-label="inputDir"><button type="button" class="btn" id="browseOriginals"></button></div>
+          </div>
           <div id="projectTree" class="tree"></div>
           <p class="hint" id="projectOutput"></p>
+          <p class="hint" id="portableNote"></p>
+          <button type="button" class="btn" id="portableButton" hidden></button>
         </section>
         <section class="card start-only">
           <h2 data-i18n="settings"></h2>
@@ -74,6 +80,7 @@
           <div class="segmented" id="sourceChoice" role="radiogroup" data-i18n-label="select">
             <label><input type="radio" name="source" value="files" checked><span data-i18n="sourceFiles"></span></label>
             <label><input type="radio" name="source" value="folder"><span data-i18n="sourceFolder"></span></label>
+            <label><input type="radio" name="source" value="project"><span data-i18n="sourceProject"></span></label>
           </div>
         </div>
         <div id="filePicker">
@@ -94,7 +101,13 @@
             <label class="field" for="batch_dir"><span data-i18n="batchDir"></span></label>
             <div class="folder"><input id="batch_dir" type="text" dir="ltr" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="browseBatch" data-i18n="browse"></button></div>
             <small class="hint" data-i18n="batchDirHint"></small>
+            <label class="check"><input id="copy_pdfs" type="checkbox"><span><span data-i18n="copyPdfs"></span><small data-i18n="copyPdfsHint"></small></span></label>
           </div>
+        </div>
+        <div id="projectPicker" hidden>
+          <p class="hint" data-i18n="openHint"></p>
+          <label class="field" for="project_dir"><span data-i18n="projectDir"></span></label>
+          <div class="folder"><input id="project_dir" type="text" dir="ltr" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="browseProject" data-i18n="browse"></button></div>
         </div>
         <div class="actions">
           <button type="button" class="btn primary" id="runButton" disabled data-i18n="run"></button>

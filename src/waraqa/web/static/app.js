@@ -27,8 +27,9 @@ async function api(path, options) {
   try { response = await fetch(path, options); } catch { throw new Error(t("serverDown")); }
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;
-    try { detail = (await response.json()).detail || detail; } catch { /* not JSON */ }
-    throw new Error(detail);
+    let host;
+    try { const body = await response.json(); detail = body.detail || detail; host = body.host; } catch { /* not JSON */ }
+    throw Object.assign(new Error(detail), {status: response.status, host});
   }
   return response;
 }
@@ -167,6 +168,7 @@ function showFiles() {
   showSource();
 }
 async function run() {
+  if (source() === "project") return openProjectFolder();
   if (batchMode()) return startBatch();
   $("runButton").disabled = true;
   note(t("uploading"));
@@ -467,6 +469,7 @@ $("apiDocs").replaceChildren(...[
   ["POST", "/api/jobs", "Multipart form: one or more “files” and a “settings_json” field."],
   ["POST", "/api/projects", `Read every PDF below a folder: {"input_dir", "output_dir", "settings"}. Each one becomes a job.`],
   ["GET", "/api/projects/{project}", "State of every PDF. POST …/stop, …/resume or …/export for all of them; DELETE keeps the files."],
+  ["POST", "/api/projects/open", `Open the project in a folder: {"output_dir"}. 409 when it is open on another computer; "force": true takes it over.`],
   ["PATCH", "/api/jobs/{job}", `Mark as reviewed: {"reviewed": true}. Corrections are added to the files.`],
   ["GET", "/api/jobs/{job}", "Status, finished pages and output files."],
   ["POST", "/api/jobs/{job}/stop", "Pause after the pages being read now."],

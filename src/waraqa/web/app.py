@@ -46,7 +46,7 @@ from .jobs import (
     output_name,
     safe_title,
 )
-from .projects import Projects
+from .projects import Busy, Projects
 
 STATIC = Path(__file__).parent / "static"
 PAGE_ID = re.compile(r"p\d{4,}")
@@ -242,6 +242,29 @@ def _projects(request: Request) -> Projects:
     return request.app.state.projects
 
 
+async def _on_project(request: Request, action: str) -> Response:
+    _check_local(request)
+    project, raw = request.path_params["project"], [await _json(request)] if action == "find_originals" else []
+    return JSONResponse(await run_in_threadpool(getattr(_projects(request), action), project, *raw))
+
+
+async def open_project(request: Request) -> Response:
+    _check_local(request)
+    return JSONResponse(await run_in_threadpool(_projects(request).open, await _json(request)))
+
+
+async def project_originals(request: Request) -> Response:
+    return await _on_project(request, "find_originals")
+
+
+async def project_portable(request: Request) -> Response:
+    return await _on_project(request, "make_portable")
+
+
+async def project_copies(request: Request) -> Response:
+    return await _on_project(request, "copy_pdfs")
+
+
 def list_projects(request: Request) -> Response:
     return JSONResponse(_projects(request).list())
 
@@ -295,10 +318,13 @@ def output_asset(request: Request) -> Response:
 
 def output(request: Request) -> Response:
     name = request.path_params["name"]
-    response = _file(_doc_dir(request) / "out", name)
+    if not SAFE_LEAF.fullmatch(name) or name in (".", ".."):
+        raise HTTPException(404)
+    path = _store(request).output_file(request.path_params["job"], request.path_params["doc"], name)
+    response = _file(path.parent, path.name)
     if "download" in request.query_params:
         title = _store(request).snapshot(request.path_params["job"])["docs"][request.path_params["doc"]]["name"]
-        nice = FileResponse(_doc_dir(request) / "out" / name, filename=output_name(title, name))
+        nice = FileResponse(path, filename=output_name(title, name))
         response.headers["content-disposition"] = nice.headers["content-disposition"]
     elif Path(name).suffix in (".md", ".txt", ".jsonl"):
         response.headers["content-type"] = "text/plain; charset=utf-8"
@@ -317,6 +343,9 @@ def archive(request: Request) -> Response:
             for k, doc in enumerate(job["docs"]):
                 out = store.doc_dir(job_id, k) / "out"
                 folder = f"{k + 1:02d}-{safe_title(doc['name'])}"
+                pdf = store.output_file(job_id, k, "searchable.pdf")
+                if pdf.is_file() and pdf.parent != out:
+                    zf.write(pdf, f"{folder}/searchable.pdf")
                 for file in sorted(out.rglob("*")):
                     if file.is_file():
                         zf.write(file, f"{folder}/{file.relative_to(out).as_posix()}")
@@ -328,6 +357,17 @@ def archive(request: Request) -> Response:
 
 def _bad_request(_request: Request, exc: Exception) -> Response:
     return JSONResponse({"detail": str(exc)}, 400)
+
+
+def _busy(_request: Request, exc: Exception) -> Response:
+    assert isinstance(exc, Busy)
+    return JSONResponse({"detail": str(exc), "host": exc.host}, 409)
+
+
+def _disk_error(_request: Request, exc: Exception) -> Response:
+    logging.getLogger(__name__).error("a file could not be read or saved", exc_info=exc)
+    reason = getattr(exc, "strerror", None) or type(exc).__name__
+    return JSONResponse({"detail": f"A file could not be read or saved ({reason}). Is its drive connected?"}, 500)
 
 
 def _not_found(_request: Request, _exc: Exception) -> Response:
@@ -342,11 +382,15 @@ def _http_error(_request: Request, exc: Exception) -> Response:
 def create_app(
     store: JobStore, allowed_hosts: Sequence[str] = ("127.0.0.1", "localhost"), *, folders_editable: bool = True
 ) -> Starlette:
+    projects = Projects(store)
+
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette):
         store.start()
+        projects.start()
         yield
         await run_in_threadpool(store.close)
+        await run_in_threadpool(projects.close)
 
     job = "/api/jobs/{job}"
     doc = job + "/docs/{doc:int}"
@@ -360,7 +404,11 @@ def create_app(
             Route("/api/projects", list_projects, methods=["GET"]),
             Route("/api/projects", create_project, methods=["POST"]),
             Route("/api/projects/scan", scan_folder, methods=["POST"]),
+            Route("/api/projects/open", open_project, methods=["POST"]),
             Route(project, get_project, methods=["GET"]),
+            Route(project + "/originals", project_originals, methods=["POST"]),
+            Route(project + "/portable", project_portable, methods=["POST"]),
+            Route(project + "/copies", project_copies, methods=["POST"]),
             Route(project, delete_project, methods=["DELETE"]),
             Route(project + "/stop", stop_project, methods=["POST"]),
             Route(project + "/resume", resume_project, methods=["POST"]),
@@ -382,11 +430,17 @@ def create_app(
             Mount("/static", StaticFiles(directory=STATIC)),
         ],
         middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts)), Middleware(LocalOnly)],
-        exception_handlers={BadRequest: _bad_request, KeyError: _not_found, HTTPException: _http_error},
+        exception_handlers={
+            BadRequest: _bad_request,
+            Busy: _busy,
+            KeyError: _not_found,
+            OSError: _disk_error,
+            HTTPException: _http_error,
+        },
         lifespan=lifespan,
     )
     app.state.store = store
-    app.state.projects = Projects(store)
+    app.state.projects = projects
     app.state.folders_editable = folders_editable
     return app
 

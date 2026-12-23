@@ -826,6 +826,7 @@ def build_outputs(
     _extra_protected_inputs: Sequence[Path] = (),
     _prior_manifest: _PriorManifest | None = None,
     _roles_final: bool = False,
+    _searchable: bool = True,
 ) -> Result:
     out_dir = _prepare_output_dir(Path(out))
     _validate_page_and_asset_names(pages)
@@ -841,7 +842,7 @@ def build_outputs(
         else (_load_prior_manifest(out_dir) if out_dir.is_dir() else _PriorManifest(exists=False, artifact_digests={}))
     )
 
-    needs_searchable_pdf = any(p.source is not None and not p.source.has_text for p in pages)
+    needs_searchable_pdf = _searchable and any(p.source is not None and not p.source.has_text for p in pages)
     early_roots = ["book.epub", "book.html", "book.md", "book.docx", "book.jsonl", "book.txt", "manifest.json"]
     if needs_searchable_pdf:
         early_roots.append("searchable.pdf")
@@ -902,7 +903,7 @@ def build_outputs(
         write_jsonl(stage / "book.jsonl", pages)
         write_text(stage / "book.txt", pages, page_separator=page_separator)
         staged_pdf = stage / "searchable.pdf"
-        written = write_searchable_pdf(
+        written = _searchable and write_searchable_pdf(
             pages, stage_pages, staged_pdf, overwrite=True, _verified_snapshots=verified_snapshots
         )
 
