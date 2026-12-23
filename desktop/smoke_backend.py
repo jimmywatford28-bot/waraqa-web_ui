@@ -85,6 +85,16 @@ def main(backend, models):
             for name in ("one/one", "كتب/two/two"):
                 assert (results / f"{name}.txt").read_text(encoding="utf-8").count("الطريقة") >= 2, ascii(name)
                 assert (results / f"{name}-searchable.pdf").is_file(), ascii(name)
+            # Opened from its folder alone, as on another computer: moved, and without the PDFs.
+            call(f"/api/projects/{project['id']}/stop", b"")
+            open_url(Request(f"{BASE}/api/projects/{project['id']}", method="DELETE"), timeout=60).close()
+            moved = results.rename(Path(folder) / "moved")
+            library.rename(Path(folder) / "gone")
+            project = call("/api/projects/open", json.dumps({"output_dir": str(moved)}).encode())
+            assert (project["finished"], project["missing"]) == (2, 2), ascii(project)
+            book = project["books"][0]["job"]
+            call(f"/api/jobs/{book}/export", b'{"page_breaks": true}')
+            assert wait(book)["status"] == "complete"
             print("project: the results have the folders of the input")
             # Downloading still has to work, for people who choose an empty models folder.
             empty = Path(folder) / "models"

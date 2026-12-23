@@ -1,6 +1,6 @@
 name: Desktop app
 
-# Installers for Linux, as artifacts of each run. Pushing a desktop-v* tag also publishes them.
+# Installers for Windows and Linux, as artifacts of each run. Pushing a desktop-v* tag also publishes them.
 on:
   push:
     tags: ["desktop-v*"]
@@ -38,8 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Paused until the batch projects are tested on Linux. Remove the "#" to build for Windows again.
-          # - {name: windows-x64, os: windows-2022, app: dist/win-unpacked/Waraqa.exe, resources: dist/win-unpacked/resources}
+          - {name: windows-x64, os: windows-2022, app: dist/win-unpacked/Waraqa.exe, resources: dist/win-unpacked/resources}
           - {name: linux-x64, os: ubuntu-22.04, app: dist/linux-unpacked/waraqa, resources: dist/linux-unpacked/resources}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

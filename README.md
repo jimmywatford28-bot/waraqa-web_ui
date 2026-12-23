@@ -84,7 +84,10 @@ the app.
 - **Folder (batch)**: choose a folder, and every PDF in it and its subfolders is read, one by one. The results get the same
   subfolders, with a folder per PDF. The batch is kept as a project under *Runs*: open it at any time, also while it is
   still reading, to go through the books folder by folder, correct them and tick them off. The PDFs are read where they
-  are and never changed, so leave them in place until you are done. Only on the computer that runs Waraqa.
+  are and never changed. Only on the computer that runs Waraqa.
+- **Open project**: the results folder is the project. Copy all of it (also the hidden `.waraqa` inside) to another
+  computer, or keep it on a USB drive, and open it there to go on. The PDFs are not needed for reviewing and correcting,
+  only for unfinished books and searchable PDFs; they can be copied into the folder too. One computer at a time.
 - **Correct line types**: right-click a line, in the scan or the text, to make it body text, a heading, a footnote and so
   on. Shift or Ctrl selects several lines.
 - **Export** tab: once a run is finished, choose what to leave out (page headers, headings, footnotes or margin notes)

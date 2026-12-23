@@ -13,7 +13,7 @@ import multiprocessing
 import os
 import shutil
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pypdfium2 as pdfium
@@ -231,9 +231,19 @@ def assemble(
     separator: str,
     exclude: Collection[Role] = (),
     roles: Mapping[str, Mapping[int, Role]] | None = None,
+    pdf: str | None = None,
+    searchable: bool = True,
 ) -> None:
-    """Build every export from the saved pages, replacing earlier (partial) exports only on success."""
+    """Build every export from the saved pages, replacing earlier (partial) exports only on success.
+
+    ``pdf``: where the one PDF of the document is now, when it can have moved since the pages were read. Without it
+    (``searchable=False``) the searchable PDF is left as it was; everything else needs the saved pages only.
+    """
     pages = [load_page(checkpoint(work, page_id)) for page_id in page_ids]
+    if pdf is not None:
+        for page in pages:
+            if page.source is not None:
+                page.source = replace(page.source, pdf=pdf)
     # Whole-book corrections decide what is a header or heading, so they come before the roles chosen by the user and
     # before leaving anything out. The pages are kept as they are in between: the page view shows what was left out,
     # and a chosen role can be taken back.
@@ -248,7 +258,17 @@ def assemble(
     if (work / "assets").is_dir():
         shutil.copytree(work / "assets", fresh / "assets")
     fresh.mkdir(parents=True, exist_ok=True)
-    book.build_outputs(pages, fresh, title, page_breaks=page_breaks, page_separator=separator, _roles_final=True)
+    book.build_outputs(
+        pages,
+        fresh,
+        title,
+        page_breaks=page_breaks,
+        page_separator=separator,
+        _roles_final=True,
+        _searchable=searchable,
+    )
+    if not searchable and (out / "searchable.pdf").is_file():
+        shutil.copyfile(out / "searchable.pdf", fresh / "searchable.pdf")
     if not any((fresh / "assets").glob("*")):
         shutil.rmtree(fresh / "assets", ignore_errors=True)
     shutil.rmtree(out, ignore_errors=True)

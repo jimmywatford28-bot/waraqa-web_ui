@@ -17,7 +17,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, fields, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..book.convert import BOOK_MODELS, ModelPaths, load_models_from_paths
@@ -197,6 +197,81 @@ def output_name(title: str, name: str) -> str:
     return safe_title(title) + ("-searchable.pdf" if name == "searchable.pdf" else Path(name).suffix)
 
 
+def write_json(path: Path, data: object) -> None:
+    """Replace a file as a whole. Sync and antivirus programs on Windows can hold it for a moment."""
+    partial = path.with_suffix(".tmp")
+    partial.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    for wait in (0.05, 0.2, 0.5, 1, None):
+        try:
+            os.replace(partial, path)
+            return
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
+def interrupted(job: dict[str, Any]) -> dict[str, Any]:
+    """A job as it was saved, without the work that ended with the app."""
+    if job["status"] in ("queued", "running"):
+        job.update(status="paused", message="interrupted")
+        for doc in job["docs"]:
+            if doc["status"] in ("queued", "running"):
+                doc["status"] = "paused"
+    return job
+
+
+def packed(job: dict[str, Any]) -> dict[str, Any]:
+    """A job as it is saved: in a portable project, without places that are only right on this computer."""
+    if not (root := job.get("portable")):
+        return job
+    docs = [dict(doc) for doc in job["docs"]]
+    for doc in docs:
+        if doc.get("folder"):
+            doc["folder"] = Path(doc["folder"]).relative_to(root).as_posix()
+    return {k: v for k, v in job.items() if k not in ("portable", "output_dir")} | {"docs": docs}
+
+
+def _inside(path: object) -> PurePosixPath:
+    """A relative path from a project file, which can come from anywhere: it must not lead out of the project."""
+    if not isinstance(path, str) or "\x00" in path:
+        raise ValueError("bad path")
+    found = PurePosixPath(path)
+    if not found.parts or found.is_absolute() or ".." in found.parts:
+        raise ValueError("bad path")
+    if os.name == "nt" and any(c in path for c in ":\\"):
+        raise ValueError("a path that Windows cannot have")
+    return found
+
+
+def unpacked(raw: dict[str, Any], root: Path, project: str) -> dict[str, Any]:
+    """The reverse of ``packed`` for a project that is now in ``root``."""
+    path = _inside(raw["path"])
+    settings = asdict(Settings.parse(raw["settings"]))
+    docs = [dict(doc) for doc in raw["docs"]]
+    if len(docs) != 1:
+        raise ValueError("a book of a project is one document")
+    for doc in docs:
+        doc["files"] = [str(path)]
+        if doc.get("folder"):
+            doc["folder"] = str(root / _inside(doc["folder"]))
+        if not all(re.fullmatch(r"p\d{4,}", i) for i in (*doc["done"], *(p["id"] for p in doc["pages"]))):
+            raise ValueError("bad page")
+    known = {k: raw[k] for k in ("id", "created", "status", "message", "size", "exporting") if k in raw}
+    return interrupted(
+        known
+        | {
+            "project": project,
+            "path": str(path),
+            "reviewed": raw.get("reviewed") is True,
+            "settings": settings,
+            "docs": docs,
+            "portable": str(root),
+            "output_dir": str(root / path.parent),
+        }
+    )
+
+
 def folder_path(value: object, key: str) -> Path | None:
     """The full path of a folder typed or chosen by the user, or None when left empty."""
     if not isinstance(value, str) or "\x00" in value:
@@ -237,6 +312,8 @@ class JobStore:
             self.folders |= {k: saved[k] for k in self.folders if isinstance(saved.get(k), str)}
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._dirs: dict[str, Path] = {}  # jobs kept elsewhere: in the folder of their project
+        self.bases: dict[str, list[Path]] = {}  # project: folders where its PDFs can be, best first
         self._stop: set[str] = set()
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._exports: deque[str] = deque()  # finished jobs to export again, ahead of the queue
@@ -256,12 +333,7 @@ class JobStore:
             except (OSError, ValueError, KeyError, TypeError):
                 log.warning("skipping unreadable job %s", path)
                 continue
-            if job["status"] in ("queued", "running"):
-                job.update(status="paused", message="interrupted")
-                for doc in job["docs"]:
-                    if doc["status"] in ("queued", "running"):
-                        doc["status"] = "paused"
-            self._jobs[job["id"]] = job
+            self._jobs[job["id"]] = interrupted(job)
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._loop, name="waraqa-jobs", daemon=True)
@@ -300,13 +372,13 @@ class JobStore:
                 check_folder(path, create=key == "output_dir")
             chosen[key] = str(path or "")
         with self._lock:
-            partial = self._folders_file.with_suffix(".tmp")
-            partial.write_text(json.dumps(chosen, ensure_ascii=False), encoding="utf-8")
-            os.replace(partial, self._folders_file)
+            write_json(self._folders_file, chosen)
             self.folders = chosen
 
     def _publish(self, job: dict[str, Any], k: int, doc: dict[str, Any]) -> None:
         """Copy the exports to the chosen output folder, in a folder of their own that is reused on updates."""
+        if "gone" in job:
+            return
         # A project repeats the folders of its input; other jobs share one output folder.
         target = Path(job["output_dir"]) if job.get("output_dir") else self.output_dir
         out = self.doc_dir(job["id"], k) / "out"
@@ -335,6 +407,8 @@ class JobStore:
                 shutil.copyfile(out / name, folder / output_name(doc["name"], name))
             if (out / "assets").is_dir():
                 shutil.copytree(out / "assets", folder / "assets", dirs_exist_ok=True)
+            if job.get("portable"):
+                (out / "searchable.pdf").unlink(missing_ok=True)  # see output_file
         except OSError as exc:
             log.exception("exports of %s could not be copied", doc["name"])
             reason = exc.strerror or type(exc).__name__
@@ -372,8 +446,18 @@ class JobStore:
         self._queue.put(job_id)
         return self.snapshot(job_id)
 
-    def add(self, job_id: str, docs: Sequence[tuple[str, list[str]]], settings: Settings, **extra: Any) -> None:
-        """Save a new job; ``docs``: (name, files), the files relative to the job's folder or with their full path."""
+    def add(
+        self,
+        job_id: str,
+        docs: Sequence[tuple[str, list[str]]],
+        settings: Settings,
+        *,
+        folder: Path | None = None,
+        **extra: Any,
+    ) -> None:
+        """Save a new job; ``docs``: (name, files), the files relative to the job's folder."""
+        if folder is not None:
+            self._dirs[job_id] = folder
         job = {
             "id": job_id,
             "created": time.time(),
@@ -486,7 +570,9 @@ class JobStore:
             if self._get(job_id)["status"] in ("queued", "running"):
                 raise BadRequest("pause the job before deleting it")
             del self._jobs[job_id]
-        shutil.rmtree(self.root / job_id, ignore_errors=True)
+            folder = self.job_dir(job_id)
+            self._dirs.pop(job_id, None)
+        shutil.rmtree(folder, ignore_errors=True)
 
     def list(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -535,9 +621,12 @@ class JobStore:
             doc["total_pages"] = len(doc["pages"])
             doc["completed_pages"] = len(done)
             doc["pages"] = [p for p in doc["pages"] if p["id"] in done]
-            out = self.doc_dir(job_id, k) / "out"
             wanted = LINE_OUTPUTS if job["settings"]["mode"] == "lines" else OUTPUT_ORDER
-            doc["files"] = [{"name": n, "size": (out / n).stat().st_size} for n in wanted if (out / n).is_file()]
+            doc["files"] = [
+                {"name": n, "size": path.stat().st_size}
+                for n in wanted
+                if (path := self.output_file(job_id, k, n)).is_file()
+            ]
         job["total_pages"] = sum(d["total_pages"] for d in job["docs"])
         job["completed_pages"] = sum(d["completed_pages"] for d in job["docs"])
         return job
@@ -546,7 +635,72 @@ class JobStore:
         with self._lock:
             if not 0 <= doc < len(self._get(job_id)["docs"]):
                 raise KeyError(doc)
-        return self.root / job_id / f"doc{doc:04d}"
+        return self.job_dir(job_id) / f"doc{doc:04d}"
+
+    def job_dir(self, job_id: str) -> Path:
+        return self._dirs.get(job_id, self.root / job_id)
+
+    def output_file(self, job_id: str, doc: int, name: str) -> Path:
+        """An export. A project keeps its searchable PDFs, as big as the scans, only once: with the results."""
+        path = self.doc_dir(job_id, doc) / "out" / name
+        with self._lock:
+            job = self._get(job_id)
+            folder = job["docs"][doc].get("folder")
+            if name == "searchable.pdf" and job.get("portable") and folder and not path.is_file():
+                return Path(folder) / output_name(job["docs"][doc]["name"], name)
+        return path
+
+    def inputs(self, job: dict[str, Any], doc: dict[str, Any]) -> list[Path]:
+        bases = self.bases.get(job.get("project", ""), [])
+        if not bases:
+            return [self.job_dir(job["id"]) / f for f in doc["files"]]
+        places = [base / job["path"] for base in bases]
+        return [next((p for p in places if self._usable(job, doc, p)), places[-1])]
+
+    @staticmethod
+    def _usable(job: dict[str, Any], doc: dict[str, Any], path: Path) -> bool:
+        """Whether a PDF is there. Once pages were read, a file of another size is another file."""
+        try:
+            return path.is_file() and (not doc["done"] or "size" not in job or path.stat().st_size == job["size"])
+        except OSError:
+            return False
+
+    def missing_inputs(self, job_ids: Sequence[str]) -> int:
+        with self._lock:
+            found = [self._jobs[i] for i in job_ids if i in self._jobs]
+        return sum(not self._usable(j, d, p) for j in found for d in j["docs"] for p in self.inputs(j, d))
+
+    def adopt(self, job: dict[str, Any], folder: Path) -> None:
+        """Take in a job of a project that keeps its data in its own folder."""
+        with self._lock:
+            self._dirs[job["id"]] = folder
+            self._jobs[job["id"]] = job
+
+    def release(self, job_ids: Sequence[str]) -> None:
+        """Let go of jobs without deleting them. One that is being read stops, and saves nothing more."""
+        with self._lock:
+            for job_id in job_ids:
+                if (job := self._jobs.pop(job_id, None)) is not None:
+                    job["gone"] = True
+                self._dirs.pop(job_id, None)
+                self._stop.discard(job_id)
+
+    def locked(self) -> threading.RLock:
+        """While held, nothing in the jobs changes."""
+        return self._lock
+
+    def paths(self, job_ids: Sequence[str]) -> Sequence[str]:
+        with self._lock:
+            return [self._jobs[i]["path"] for i in job_ids if i in self._jobs]
+
+    def raw(self, job_ids: Sequence[str]) -> Sequence[tuple[str, dict[str, Any]]]:
+        """Copies of the saved form of jobs."""
+        with self._lock:
+            return [(i, copy.deepcopy(self._jobs[i])) for i in job_ids if i in self._jobs]
+
+    def busy(self, job_ids: Sequence[str]) -> bool:
+        with self._lock:
+            return any(self._jobs[i]["status"] in ("queued", "running") for i in job_ids if i in self._jobs)
 
     def page_record(self, job_id: str, doc: int, page_id: str) -> Path:
         """Final record of a page (after the whole-book corrections) when there is one, else its checkpoint."""
@@ -588,9 +742,7 @@ class JobStore:
                 else:
                     chosen[int(key)] = Role(role)
             path = folder / "work" / "roles.json"
-            partial = path.with_suffix(".tmp")
-            partial.write_text(json.dumps({k: v for k, v in saved.items() if v}), encoding="utf-8")
-            os.replace(partial, path)
+            write_json(path, {k: v for k, v in saved.items() if v})
             self._update(job, job["docs"][doc], edited=True)
 
     def excluded_roles(self, job_id: str) -> set[Role]:
@@ -600,11 +752,11 @@ class JobStore:
     # ---------------------------------------------------------------- background thread
 
     def _save(self, job: dict[str, Any]) -> None:
-        folder = self.root / job["id"]
+        if "gone" in job:
+            return
+        folder = self.job_dir(job["id"])
         folder.mkdir(exist_ok=True)
-        partial = folder / "job.tmp"
-        partial.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
-        os.replace(partial, folder / "job.json")
+        write_json(folder / "job.json", packed(job))
 
     def _update(self, job: dict[str, Any], target: dict[str, Any] | None = None, **values: Any) -> None:
         with self._lock:
@@ -626,10 +778,10 @@ class JobStore:
             job = self._jobs.get(job_id)
             if job is None or job["status"] != "queued":
                 return
+        try:
             if job_id in self._stop:
                 self._pause(job)
                 return
-        try:
             self._run(job)
         except Exception as exc:
             log.exception("job %s failed", job_id)
@@ -637,11 +789,13 @@ class JobStore:
                 for doc in job["docs"]:
                     if doc["status"] in ("queued", "running"):
                         doc["status"] = "paused"
-                self._update(job, status="failed", message=str(exc) or type(exc).__name__, exporting=False)
-                if isinstance(exc, ModelsUnavailable) and job.get("project"):  # the next books would fail as well
+                with contextlib.suppress(OSError):  # the disk itself can be what failed
+                    self._update(job, status="failed", message=str(exc) or type(exc).__name__, exporting=False)
+                if isinstance(exc, (ModelsUnavailable, OSError)) and job.get("project"):  # the next would fail as well
                     for other in self._jobs.values():
                         if other.get("project") == job["project"] and other["status"] == "queued":
-                            self._pause(other)
+                            with contextlib.suppress(OSError):
+                                self._pause(other)
 
     def _pause(self, job: dict[str, Any]) -> None:
         with self._lock:
@@ -714,13 +868,23 @@ class JobStore:
 
     def _read_book(self, job: dict[str, Any], k: int, doc: dict[str, Any], settings: Settings) -> None:
         work = self.doc_dir(job["id"], k) / "work"
-        inputs = [self.root / job["id"] / f for f in doc["files"]]
-        for path in inputs:
-            if not path.is_file():
-                raise ValueError(f"{path} was moved or deleted. Put it back, then resume.")
-        tasks = engine.plan(inputs, settings.page_list(), work)
-        pages = [{"id": t.page_id, "source": Path(t.path).name, "number": t.number} for t in tasks]
-        saved = [t.page_id for t in tasks if engine.checkpoint(work, t.page_id).is_file()]
+        inputs = self.inputs(job, doc)
+        absent = next((path for path in inputs if not self._usable(job, doc, path)), None)
+        tasks = [] if absent else engine.plan(inputs, settings.page_list(), work)
+        read = [i for i in (p["id"] for p in doc["pages"]) if engine.checkpoint(work, i).is_file()]
+        if tasks and read and job.get("project"):
+            source = engine.load_page(engine.checkpoint(work, read[0])).source
+            if source is not None and source.sha256 != tasks[0].sha256:
+                absent = inputs[0]
+        if absent is None:
+            pages = [{"id": t.page_id, "source": Path(t.path).name, "number": t.number} for t in tasks]
+            saved = [t.page_id for t in tasks if engine.checkpoint(work, t.page_id).is_file()]
+        elif doc["pages"] and len(read) == len(doc["pages"]):
+            tasks, pages, saved = [], doc["pages"], read  # the exports are made from the saved pages
+        elif absent.is_file():
+            raise ValueError(f"{absent} is not the file that was read before. Put the original back, then resume.")
+        else:
+            raise ValueError(f"{absent} was moved or deleted. Put it back, then resume.")
         self._update(job, doc, pages=pages, done=saved)
 
         def done(page_id: str) -> None:
@@ -730,7 +894,7 @@ class JobStore:
 
         def stopping() -> bool:
             self._run_exports()
-            return job["id"] in self._stop
+            return job["id"] in self._stop or "gone" in job
 
         def load(files: dict[str, str | None]) -> Any:
             paths = ModelPaths(**{"english": None, **files})  # type: ignore[arg-type]
@@ -750,7 +914,7 @@ class JobStore:
                     engine.run_pages(todo, models, done=done, stopping=stopping)
         finally:
             finished = [p["id"] for p in pages if p["id"] in set(doc["done"])]
-            if finished:  # also after a pause or an error, so finished pages can be downloaded
+            if finished and "gone" not in job:  # also after a pause or an error, so finished pages can be downloaded
                 current = None
                 while current != (current := Settings(**job["settings"])):  # it can change while the files are made
                     self._update(job, doc, edited=False)  # a role changed from here on waits for the next export
@@ -763,6 +927,8 @@ class JobStore:
                         separator=current.page_separator,
                         exclude=current.excluded_roles,
                         roles=self.roles(job["id"], k),
+                        pdf=None if not job.get("project") else str(inputs[0].resolve() if not absent else job["path"]),
+                        searchable=absent is None,
                     )
         self._update(job, doc, status="complete" if len(finished) == len(pages) else "paused")
 
@@ -780,7 +946,7 @@ class JobStore:
                 continue
             if job["id"] in self._stop:
                 break
-            path = self.root / job["id"] / file
+            path = self.job_dir(job["id"]) / file
             image = next(iter_pages(path)).image
             result = ocr.recognize([image], crop=settings.crop, split=settings.split)[0]
             engine.save_preview(image, folder / "work/previews" / f"{page_id}.jpg")

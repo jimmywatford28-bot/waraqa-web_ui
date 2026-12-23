@@ -4,16 +4,18 @@ let project = null, projectTimer = null, treeKey = "", treeRows = new Map(), tre
 
 // ---------------------------------------------------------------- new project
 
-const batchMode = () => mode() === "book" && !!config?.folders_editable && document.querySelector("input[name=source]:checked").value === "folder";
+const source = () => mode() === "book" && config?.folders_editable ? document.querySelector("input[name=source]:checked").value : "files";
+const batchMode = () => source() === "folder";
+const postJSON = (path, body = {}) => getJSON(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
 function showSource() {
-  const batch = batchMode();
+  const from = source(), batch = from === "folder";
   $("sourceChoice").hidden = mode() !== "book" || !config?.folders_editable;
-  $("filePicker").hidden = batch; $("folderPicker").hidden = !batch;
-  document.querySelectorAll("[data-files-only]").forEach((n) => { n.hidden = batch; });
-  $("browseInput").hidden = $("browseBatch").hidden = !desktop;
+  $("filePicker").hidden = from !== "files"; $("folderPicker").hidden = !batch; $("projectPicker").hidden = from !== "project";
+  document.querySelectorAll("[data-files-only]").forEach((n) => { n.hidden = from !== "files"; });
+  $("browseInput").hidden = $("browseBatch").hidden = $("browseProject").hidden = !desktop;
   $("scanButton").hidden = !!desktop;  // choosing in the dialog, or Enter, already starts the search
-  $("runButton").textContent = t(batch ? "runBatch" : "run");
-  $("runButton").disabled = batch ? !scanned?.books.length : !files.length;
+  $("runButton").textContent = t({files: "run", folder: "runBatch", project: "openProject"}[from]);
+  $("runButton").disabled = batch ? !scanned?.books.length : from === "project" ? !$("project_dir").value.trim() : !files.length;
 }
 async function scanFolder() {
   const path = $("input_dir").value.trim(), request = ++scanRequest;
@@ -40,12 +42,27 @@ function showScan() {
 async function startBatch() {
   $("runButton").disabled = true;
   try {
-    const created = await getJSON("api/projects", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({input_dir: scanned.input_dir, output_dir: $("batch_dir").value, settings: settings()})});
+    const created = await getJSON("api/projects", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({input_dir: scanned.input_dir, output_dir: $("batch_dir").value, settings: settings(), copy_pdfs: $("copy_pdfs").checked})});
     scanned = null; $("input_dir").value = ""; showScan(); note("");
     showProjectView(created);
     refreshHistory();
   } catch (e) { note(e.message); }
   showSource();
+}
+
+async function openProjectFolder(path = $("project_dir").value) {
+  $("runButton").disabled = true;
+  try {
+    let opened;
+    try { opened = await postJSON("api/projects/open", {output_dir: path}); } catch (e) {
+      if (e.status !== 409) throw e;
+      if (!confirm(t("busyConfirm")(e.host || t("busyConfirmHere")))) return;
+      opened = await postJSON("api/projects/open", {output_dir: path, force: true});
+    }
+    $("project_dir").value = ""; note("");
+    showProjectView(opened);
+    refreshHistory();
+  } catch (e) { note(e.message); } finally { showSource(); }
 }
 
 // ---------------------------------------------------------------- folder tree
@@ -75,6 +92,7 @@ function folderTree(books, leaf, extra = () => []) {
 // ---------------------------------------------------------------- open project
 
 const currentBook = () => project?.books.find((b) => b.job === jobId);
+const copying = () => project.copy_pdfs && project.copied + project.missing < project.total && !project.copy_error;
 const waiting = (b) => b.status === "complete" && !b.reviewed;
 async function openProject(id, book) {
   try { showProjectView(await getJSON(`api/projects/${id}`), book); note(""); } catch (e) { location.hash = ""; note(e.message); }
@@ -99,7 +117,7 @@ function closeProject() {
 }
 function followProject() {
   clearTimeout(projectTimer);
-  if (project && ACTIVE.includes(project.status)) projectTimer = setTimeout(pollProject, 2000);
+  if (project && (ACTIVE.includes(project.status) || copying())) projectTimer = setTimeout(pollProject, 2000);
 }
 async function pollProject() {
   const id = project?.id;
@@ -115,7 +133,11 @@ async function pollProject() {
     // A book opened while it was waiting or paused starts to change once its turn comes.
     const book = currentBook();
     if (book && job && !ACTIVE.includes(job.status) && book.status !== job.status) poll(jobId);
-  } catch (e) { if (project?.id === id) $("projectNote").textContent = e.message; projectTimer = setTimeout(pollProject, 4000); return; }
+  } catch (e) {
+    if (project?.id === id && [400, 409].includes(e.status)) { closeProject(); refreshHistory(); note(e.message); return; }  // its folder went away, or another computer took it
+    if (project?.id === id) $("projectNote").textContent = e.message;
+    projectTimer = setTimeout(pollProject, 4000); return;
+  }
   followProject();
 }
 async function projectAction(action, body) {
@@ -175,7 +197,15 @@ function showProject() {
   $("projectState").textContent = stopping ? t("stopping") : t(project.status);
   $("projectProgress").value = project.total ? project.finished / project.total : 0;
   $("projectCount").textContent = t("booksRead")(project.finished, project.total, project.reviewed);
-  $("projectNote").textContent = "";
+  $("projectNote").textContent = project.copy_error || "";
+  $("findOriginals").hidden = !project.missing || !config.folders_editable;
+  $("missingNote").textContent = t("missingPdfs")(project.missing);
+  $("originals_dir").hidden = !!desktop; $("browseOriginals").textContent = t(desktop ? "findPdfs" : "findPdfsHere");
+  $("portableNote").textContent = !project.portable ? t("notPortable") : copying() ? t("copying")(project.copied, project.total) : `${t("portable")}${project.copy_pdfs && project.copied === project.total ? ` ${t("pdfsInside")}` : ""}`;
+  const canCopy = project.portable && project.missing < project.total && (!project.copy_pdfs || !!project.copy_error);
+  $("portableButton").hidden = !config.folders_editable || !(canCopy || !project.portable);
+  $("portableButton").disabled = !project.portable && ACTIVE.includes(project.status);
+  $("portableButton").textContent = t(project.portable ? "addPdfs" : "makePortable");
   $("stopProject").hidden = !active; $("stopProject").disabled = stopping;
   $("resumeProject").hidden = active || !project.books.some((b) => ["paused", "failed"].includes(b.status));
   $("resumeProject").textContent = t(project.status === "paused" ? "resume" : "retryFailed");
@@ -200,9 +230,18 @@ async function setReviewed(reviewed) {
   if (next) openBook(next.job);
   else { poll(id); if (reviewed) note(t("noneLeft"), true); }
 }
+async function changeProject(action, body) {
+  const id = project.id;
+  try {
+    const next = await postJSON(`api/projects/${id}/${action}`, body);
+    if (project?.id !== id) return;
+    project = next; note(""); showProject(); followProject(); refreshHistory();
+  } catch (e) { note(e.message); if (project) showProject(); }
+}
 function projectRow(p, date) {
+  const away = !("total" in p);
   return el("div", {className: "history-row" + (p.id === project?.id ? " active" : "")},
-    el("button", {type: "button", className: "open", onclick: () => openProject(p.id)}, el("strong", {textContent: p.name, dir: "auto"}), el("small", {textContent: `${t(p.status)} · ${t("booksRead")(p.finished, p.total, p.reviewed)} · ${date}`})),
+    el("button", {type: "button", className: "open", onclick: () => p.status === "busy" ? openProjectFolder(p.output_dir) : openProject(p.id), title: p.output_dir}, el("strong", {textContent: p.name, dir: "auto"}), el("small", {textContent: away ? `${t(p.status === "missing" ? "missing_project" : "busy")}${p.host ? ` (${p.host})` : ""} · ${date}` : `${t(p.status)} · ${t("booksRead")(p.finished, p.total, p.reviewed)} · ${date}`})),
     ...(ACTIVE.includes(p.status) ? [] : [el("button", {type: "button", textContent: "×", title: t("delProject"), "aria-label": `${t("delProject")}: ${p.name}`, onclick: () => removeProject(p.id)})]));
 }
 async function removeProject(id) {
@@ -220,6 +259,18 @@ function projectEvents() {
   $("scanButton").onclick = scanFolder;
   $("browseInput").onclick = async () => { const path = await desktop.chooseFolder($("input_dir").value); if (path) { $("input_dir").value = path; scanFolder(); } };
   $("browseBatch").onclick = async () => { const path = await desktop.chooseFolder($("batch_dir").value); if (path) $("batch_dir").value = path; };
+  $("project_dir").oninput = showSource;
+  $("project_dir").onkeydown = (e) => { if (e.key === "Enter" && !$("runButton").disabled) openProjectFolder(); };
+  $("browseProject").onclick = async () => { const path = await desktop.chooseFolder($("project_dir").value); if (path) { $("project_dir").value = path; openProjectFolder(); } };
+  $("browseOriginals").onclick = async () => {
+    const path = desktop ? await desktop.chooseFolder(project.input_dir) : $("originals_dir").value;
+    if (path && project) changeProject("originals", {input_dir: path});
+  };
+  $("portableButton").onclick = () => {
+    $("portableButton").disabled = true;
+    if (!project.portable) $("portableNote").textContent = t("movingProject");
+    changeProject(project.portable ? "copies" : "portable");
+  };
   $("closeProject").onclick = () => { closeProject(); refreshHistory(); };
   $("stopProject").onclick = () => projectAction("stop");
   $("resumeProject").onclick = () => projectAction("resume");
