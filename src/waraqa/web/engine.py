@@ -12,7 +12,7 @@ import json
 import multiprocessing
 import os
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,10 +21,12 @@ from PIL import Image
 
 from ..book._paths import _file_sha256
 from ..book.analyze import Models, analyze_page
+from ..book.book_rules import fix_book
 from ..book.convert import ModelPaths
 from ..book.export import blocks, heading_levels, markdown
 from ..book.page import Page
 from ..book.render import BookRenderer, html_document
+from ..book.roles import Role
 from ..book.source import iter_pages
 from ..book.toc import table_of_contents
 
@@ -173,9 +175,34 @@ def load_page(path: Path) -> Page:
     return Page.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
-def assemble(work: Path, out: Path, page_ids: Sequence[str], title: str, *, page_breaks: bool, separator: str) -> None:
+def leave_out(page: Page, roles: Collection[Role]) -> Page:
+    """Drop the text of lines with these roles from everything made from ``page``; the lines keep their places."""
+    for line in page.lines:
+        if line.role in roles:
+            line.role, line.text, line.visual = Role.OTHER, "", ""
+    return page
+
+
+def assemble(
+    work: Path,
+    out: Path,
+    page_ids: Sequence[str],
+    title: str,
+    *,
+    page_breaks: bool,
+    separator: str,
+    exclude: Collection[Role] = (),
+) -> None:
     """Build every export from the saved pages, replacing earlier (partial) exports only on success."""
     pages = [load_page(checkpoint(work, page_id)) for page_id in page_ids]
+    # Whole-book corrections decide what is a header or heading, so they come before leaving anything out. The
+    # corrected pages are kept complete: the page view still shows what was left out.
+    fix_book(pages)
+    final = work / "final"
+    final.mkdir(exist_ok=True)
+    for page in pages:
+        (final / f"{page.name}.json").write_text(json.dumps(page.to_dict(), ensure_ascii=False), encoding="utf-8")
+        leave_out(page, exclude)
     fresh = out.with_name(out.name + ".new")
     shutil.rmtree(fresh, ignore_errors=True)
     if (work / "assets").is_dir():

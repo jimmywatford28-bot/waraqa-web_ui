@@ -3,6 +3,8 @@ const $ = (id) => document.getElementById(id);
 const ACTIVE = ["queued", "running"];
 const ROLE_COLORS = {body: "#0f766e", matn: "#b45309", sharh: "#0369a1", marginalia: "#7c3aed", heading: "#be123c", header: "#64748b", pagenum: "#64748b", footnote: "#4d7c0f", poetry: "#c026d3", caption: "#0891b2", table: "#1d4ed8", figure_text: "#78716c", code: "#334155", other: "#94a3b8"};
 const OUT_OF_FLOW = ["header", "pagenum", "figure_text", "other"];
+const EXCLUDE = ["exclude_headers", "exclude_headings", "exclude_footnotes", "exclude_marginalia"];
+const desktop = window.waraqaDesktop;  // only in the desktop app: folder dialogs
 const DEFAULTS = {version: "v1", workers: 1, english: true, pageBreaks: false, separator: "", threshold: 0.3, crop: true, split: true};
 
 let lang = localStorage.getItem("waraqa-lang") || (navigator.language.startsWith("ar") ? "ar" : "en");
@@ -37,8 +39,15 @@ const mode = () => document.querySelector("input[name=mode]:checked").value;
 // ---------------------------------------------------------------- settings
 
 function saveOptions() {
-  localStorage.setItem("waraqa-options", JSON.stringify({version: $("version").value, workers: +$("workers").value, english: $("english").checked, pageBreaks: $("pageBreaks").checked, separator: $("separator").value, threshold: +$("threshold").value, crop: $("crop").checked, split: $("split").checked}));
+  localStorage.setItem("waraqa-options", JSON.stringify({version: $("version").value, workers: +$("workers").value, english: $("english").checked, pageBreaks: $("pageBreaks").checked, separator: $("separator").value, threshold: +$("threshold").value, crop: $("crop").checked, split: $("split").checked, ...excluded()}));
   showValues();
+  showExportButton();
+}
+const excluded = () => Object.fromEntries(EXCLUDE.map((id) => [id, $(id).checked]));
+const exportSettings = () => ({...excluded(), page_breaks: $("pageBreaks").checked, page_separator: $("separator").value});
+function showExportButton() {
+  const finished = job && job.settings.mode === "book" && ["complete", "completed_with_errors"].includes(job.status);
+  $("exportButton").hidden = !finished || !Object.entries(exportSettings()).some(([k, v]) => (job.settings[k] ?? false) !== v);
 }
 function showValues() {
   $("workersValue").textContent = $("workers").value;
@@ -47,7 +56,7 @@ function showValues() {
 function setOptions(o) {
   if (config.versions.includes(o.version)) $("version").value = o.version;
   for (const id of ["workers", "separator", "threshold"]) $(id).value = o[id];
-  for (const id of ["english", "pageBreaks", "crop", "split"]) $(id).checked = !!o[id];
+  for (const id of ["english", "pageBreaks", "crop", "split", ...EXCLUDE]) $(id).checked = !!o[id];
   showValues();
 }
 function settings() {
@@ -55,7 +64,7 @@ function settings() {
   const common = {mode: m, version: $("version").value};
   if (m === "lines") return {...common, crop: $("crop").checked, split: $("split").checked};
   return {...common, pages: $("pages").value, title: $("bookTitle").value, combine: $("combine").checked, workers: +$("workers").value,
-    english: $("english").checked, page_breaks: $("pageBreaks").checked, page_separator: $("separator").value, layout_threshold: +$("threshold").value};
+    english: $("english").checked, ...exportSettings(), layout_threshold: +$("threshold").value};
 }
 async function refreshModels() {
   try {
@@ -71,6 +80,7 @@ function showModels() {
   $("modelPillText").textContent = label;
   $("modelStatus").className = "models" + (modelState.ready ? " ready" : "");
   const missing = modelState.files.filter((f) => !f.ready).map((f) => f.name).join(", ");
+  $("modelStatus").title = modelState.folder;
   $("modelStatus").replaceChildren(el("strong", {textContent: label}), missing ? `${t("missingLocal")} ${missing}` : "");
 }
 function showMode() {
@@ -81,6 +91,22 @@ function showMode() {
   $("fileInput").accept = accepted.join(",");
   $("dropHint").textContent = accepted.map((s) => s.slice(1).toUpperCase()).join(" · ");
 }
+function showFolders() {
+  for (const key of ["model_dir", "output_dir"]) {
+    $(key).value = config.folders[key]; $(key).placeholder = t("folderDefault"); $(key).disabled = !config.folders_editable;
+  }
+  document.querySelectorAll("[data-browse]").forEach((b) => { b.hidden = !desktop; });
+  $("folderNote").textContent = config.folders_editable ? "" : t("foldersLocked");
+}
+async function saveFolder(key, value) {
+  const note = $("folderNote");
+  try {
+    config.folders = await getJSON("api/folders", {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({[key]: value})});
+    showFolders();
+    note.className = "note"; note.textContent = t("foldersSaved");
+    refreshModels();
+  } catch (e) { note.className = "note error"; note.textContent = e.message; }
+}
 function applyLanguage() {
   document.documentElement.lang = lang;
   document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
@@ -89,6 +115,7 @@ function applyLanguage() {
   $("langButton").textContent = t("other");
   $("themeButton").textContent = t(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
   if (config) {
+    showFolders();
     $("dataDir").replaceChildren(`${t("dataDir")} `, el("bdi", {textContent: config.data_dir}));
     if (config.custom_reader) $("version").options[0].textContent = t("readerCustom");
   }
@@ -166,10 +193,10 @@ async function poll(id) {
     else { jobId = null; location.hash = ""; }
   }
 }
-async function jobAction(action) {
+async function jobAction(action, body) {
   const id = jobId;
   clearTimeout(pollTimer);
-  try { await api(`api/jobs/${id}/${action}`, {method: "POST"}); } catch (e) { note(e.message); }
+  try { await api(`api/jobs/${id}/${action}`, {method: "POST", ...(body && {headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)})}); } catch (e) { note(e.message); }
   if (id === jobId) poll(id);
 }
 function showJob() {
@@ -181,6 +208,7 @@ function showJob() {
   $("stopButton").hidden = !active;
   $("stopButton").disabled = job.message === "stopping";
   $("resumeButton").hidden = !["paused", "failed", "completed_with_errors"].includes(job.status);
+  showExportButton();
   $("zipLink").hidden = active || !job.docs.some((d) => d.files.length);
   $("zipLink").href = `api/jobs/${job.id}/results.zip`;
   const waiting = active && !job.total_pages;
@@ -207,7 +235,7 @@ function showJob() {
     b.hidden = lines && ["preview", "markdown"].includes(b.dataset.tab);
   });
   // Only redraw when the shown content can have changed, so scrolling and selection survive the polling.
-  const key = [job.id, docIndex, tab, pageId, doc.files.map((f) => f.size), lines ? doc.completed_pages : "", doc.pages.length > 0, active].join("|");
+  const key = [job.id, docIndex, tab, pageId, doc.files.map((f) => f.size), lines ? doc.completed_pages : "", doc.pages.length > 0, active, doc.folder, JSON.stringify(EXCLUDE.map((k) => job.settings[k]))].join("|");
   if (key !== paneKey) { paneKey = key; showPane(doc, lines); }
 }
 
@@ -224,9 +252,10 @@ async function showPane(doc, lines) {
     else if (tab === "page") content = pageId === "all" ? empty(t("choosePage")) : pageView(await getJSON(`${base}/pages/${pageId}.json`), `${base}/pages/${pageId}.jpg`);
     else {
       const whole = pageId === "all", ready = !whole || doc.files.some((f) => f.name === "book.md");
+      const version = `?${EXCLUDE.map((k) => +!!job.settings[k]).join("")}`;  // reload when the exports change
       const source = whole ? `${base}/files/book` : `${base}/pages/${pageId}`;
       if (!ready) content = empty(t("choosePage"));
-      else if (tab === "preview") content = el("iframe", {src: `${source}.html`, title: t("tabPreview"), sandbox: ""});
+      else if (tab === "preview") content = el("iframe", {src: `${source}.html${version}`, title: t("tabPreview"), sandbox: ""});
       else {
         const text = await (await api(`${source}.md`)).text();
         content = el("div", {}, el("div", {className: "toolbar"}, copyButton(() => text)), el("pre", {className: "source", textContent: text, dir: "rtl"}));
@@ -252,7 +281,9 @@ function copyButton(text) {
 }
 function outputList(doc, base) {
   if (!doc.files.length) return empty(t("noFiles"));
-  return el("div", {className: "outputs"}, ...doc.files.map((f) => el("a", {href: `${base}/files/${f.name}?download`, download: ""}, el("strong", {textContent: t("files")[f.name] || f.name}), el("small", {textContent: fileSize(f.size), dir: "ltr"}))));
+  const saved = doc.folder && el("div", {className: "saved"}, el("span", {}, `${t("savedIn")} `, el("bdi", {textContent: doc.folder})),
+    ...(desktop ? [el("button", {type: "button", className: "btn", textContent: t("openFolder"), onclick: () => desktop.openFolder(doc.folder)})] : []));
+  return el("div", {className: "outputs"}, ...(saved ? [saved] : []), ...doc.files.map((f) => el("a", {href: `${base}/files/${f.name}?download`, download: ""}, el("strong", {textContent: t("files")[f.name] || f.name}), el("small", {textContent: fileSize(f.size), dir: "ltr"}))));
 }
 async function lineResults(doc, base) {
   const rows = await Promise.all(doc.pages.map(async (p) => ({id: p.id, ...await getJSON(`${base}/pages/${p.id}.json`)})));
@@ -265,6 +296,7 @@ function pageView(page, picture) {
   const svgNode = (name, attrs) => { const n = document.createElementNS("http://www.w3.org/2000/svg", name); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
   const rectOf = ([x0, y0, x1, y1]) => ({x: x0, y: y0, width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0)});
   const svg = svgNode("svg", {viewBox: `0 0 ${page.width} ${page.height}`, preserveAspectRatio: "none"});
+  const leftOut = [...OUT_OF_FLOW, ...EXCLUDE.filter((k) => job.settings[k]).map((k) => ({exclude_headers: "header", exclude_headings: "heading", exclude_footnotes: "footnote", exclude_marginalia: "marginalia"})[k])];
   const inOrder = [...new Set([...page.order, ...page.lines.keys()])];
   const boxes = new Map(), rows = new Map(), used = new Set();
   const select = (i, from) => {
@@ -280,7 +312,7 @@ function pageView(page, picture) {
     rect.firstChild.textContent = t("roles")[line.role];
     rect.onclick = () => select(i, "scan");
     svg.append(rect); boxes.set(i, rect);
-    rows.set(i, el("button", {type: "button", className: "line" + (OUT_OF_FLOW.includes(line.role) ? " muted" : ""), style: color, onclick: () => select(i, "list")},
+    rows.set(i, el("button", {type: "button", className: "line" + (leftOut.includes(line.role) ? " muted" : ""), style: color, onclick: () => select(i, "list")},
       el("span", {className: "role", textContent: t("roles")[line.role]}), el("span", {className: "text", textContent: line.text || "—"})));
   }
   const sheet = el("div", {className: "sheet" + (showBoxes ? "" : " plain")}, el("img", {src: picture, alt: t("page")}), svg);
@@ -289,7 +321,7 @@ function pageView(page, picture) {
   const toggle = el("input", {type: "checkbox", checked: showBoxes, onchange: (e) => { showBoxes = e.target.checked; sheet.classList.toggle("plain", !showBoxes); }});
   const button = (label, action) => el("button", {type: "button", className: "btn", textContent: label, onclick: action});
   setZoom(zoom);
-  const text = () => inOrder.filter((i) => !OUT_OF_FLOW.includes(page.lines[i].role)).map((i) => page.lines[i].text).join("\n");
+  const text = () => inOrder.filter((i) => !leftOut.includes(page.lines[i].role)).map((i) => page.lines[i].text).join("\n");
   return el("div", {}, el("div", {className: "viewer"},
     el("div", {}, el("div", {className: "toolbar"}, button("−", () => setZoom(zoom - 0.25)), percent, button("+", () => setZoom(zoom + 0.25)), button(t("fit"), () => setZoom(1)), el("span", {className: "spacer"}), el("label", {className: "note"}, toggle, ` ${t("boxes")}`)), el("div", {className: "scan"}, sheet)),
     el("div", {}, el("div", {className: "toolbar"}, copyButton(text)), el("div", {className: "lines"}, ...(rows.size ? rows.values() : [empty(t("noLines"))])))),
@@ -310,9 +342,11 @@ const showDrawer = (name) => {
 };
 document.querySelectorAll("[data-drawer]").forEach((b) => { b.onclick = () => showDrawer(b.dataset.drawer); });
 $("resetConfig").onclick = () => { setOptions({...DEFAULTS, version: $("version").value, workers: $("workers").value, separator: config.page_separator}); saveOptions(); refreshModels(); };
-for (const id of ["workers", "threshold", "separator", "pageBreaks", "crop", "split"]) $(id).addEventListener("input", saveOptions);
+for (const id of ["workers", "threshold", "separator", "pageBreaks", "crop", "split", ...EXCLUDE]) $(id).addEventListener("input", saveOptions);
 for (const id of ["version", "english"]) $(id).addEventListener("change", () => { saveOptions(); refreshModels(); });
 document.querySelectorAll("input[name=mode]").forEach((r) => { r.onchange = () => { showMode(); refreshModels(); }; });
+for (const key of ["model_dir", "output_dir"]) $(key).onchange = () => saveFolder(key, $(key).value);
+document.querySelectorAll("[data-browse]").forEach((b) => { b.onclick = async () => { const path = await desktop.chooseFolder($(b.dataset.browse).value); if (path) saveFolder(b.dataset.browse, path); }; });
 $("dropZone").onclick = () => $("fileInput").click();
 $("fileInput").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
 const dropZone = $("dropZone");
@@ -322,6 +356,7 @@ document.addEventListener("drop", (e) => { e.preventDefault(); dropZone.classLis
 document.addEventListener("paste", (e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } });
 $("runButton").onclick = run;
 $("stopButton").onclick = () => jobAction("stop");
+$("exportButton").onclick = () => jobAction("export", exportSettings());
 $("resumeButton").onclick = () => jobAction("resume");
 $("docSelect").onchange = (e) => { docIndex = +e.target.value; pageId = ""; showJob(); };
 $("pageSelect").onchange = (e) => { pageId = e.target.value; showJob(); };
@@ -335,6 +370,7 @@ $("apiDocs").replaceChildren(...[
   ["GET", "/api/jobs/{job}", "Status, finished pages and output files."],
   ["POST", "/api/jobs/{job}/stop", "Pause after the pages being read now."],
   ["POST", "/api/jobs/{job}/resume", "Continue from the saved pages."],
+  ["POST", "/api/jobs/{job}/export", "Make the exports again with other exclude_…, page_breaks or page_separator values."],
   ["GET", "/api/jobs/{job}/docs/{n}/pages/{page}.json", "One page: lines, boxes, roles and order. Also .jpg, .html and .md."],
   ["GET", "/api/jobs/{job}/docs/{n}/files/{name}", "One output, for example book.epub."],
   ["GET", "/api/jobs/{job}/results.zip", "All outputs."],

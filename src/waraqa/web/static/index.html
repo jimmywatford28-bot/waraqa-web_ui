@@ -35,8 +35,25 @@
             <label class="field"><span data-i18n="bookTitle"></span><input id="bookTitle" type="text" dir="auto" autocomplete="off"><small data-i18n="bookTitleHint"></small></label>
             <label class="field"><span><span data-i18n="workers"></span> <b id="workersValue">1</b></span><input id="workers" type="range" min="1" max="1" value="1"><small data-i18n="workersHint"></small></label>
             <label class="check"><input id="combine" type="checkbox"><span data-i18n="combine"></span></label>
+            <fieldset><legend data-i18n="exclude"></legend>
+              <label class="check"><input id="exclude_headers" type="checkbox"><span data-i18n="exHeaders"></span></label>
+              <label class="check"><input id="exclude_headings" type="checkbox"><span data-i18n="exHeadings"></span></label>
+              <label class="check"><input id="exclude_footnotes" type="checkbox"><span data-i18n="exFootnotes"></span></label>
+              <label class="check"><input id="exclude_marginalia" type="checkbox"><span data-i18n="exMarginalia"></span></label>
+              <small class="hint" data-i18n="excludeHint"></small>
+            </fieldset>
           </div>
           <div class="models" id="modelStatus"></div>
+        </section>
+        <section class="card" id="folders">
+          <h2 data-i18n="folders"></h2>
+          <label class="field" for="model_dir"><span data-i18n="modelDir"></span></label>
+          <div class="folder"><input id="model_dir" type="text" dir="ltr" autocomplete="off" spellcheck="false"><button type="button" class="btn" data-browse="model_dir" data-i18n="browse" hidden></button></div>
+          <small class="hint" data-i18n="modelDirHint"></small>
+          <label class="field" for="output_dir"><span data-i18n="outputDir"></span></label>
+          <div class="folder"><input id="output_dir" type="text" dir="ltr" autocomplete="off" spellcheck="false"><button type="button" class="btn" data-browse="output_dir" data-i18n="browse" hidden></button></div>
+          <small class="hint" data-i18n="outputDirHint"></small>
+          <p class="note" id="folderNote" role="status"></p>
         </section>
         <section class="card">
           <h2 data-i18n="history"></h2>
@@ -62,6 +79,7 @@
             <div><strong id="jobState"></strong> <span class="note" id="jobMessage" role="status"></span></div>
             <div class="actions">
               <button type="button" class="btn" id="stopButton" data-i18n="pause"></button>
+              <button type="button" class="btn" id="exportButton" data-i18n="reexport"></button>
               <button type="button" class="btn" id="resumeButton" data-i18n="resume"></button>
               <a class="btn" id="zipLink" data-i18n="zip"></a>
             </div>

@@ -78,9 +78,23 @@ output or a ZIP. Finished pages are saved as they are read, so a run can be paus
 the app.
 
 - Uploads and results are kept in `~/.waraqa/web` (change with `--data`) until you delete the run.
-- Offline use: `--model-dir DIR`, with the same `models/` and `book/` files as the command line.
+- **Models folder** (`--model-dir DIR`): where the `.onnx` files are, in `models/` and `book/` or all in one folder.
+  Missing ones are downloaded into it.
+- **Output folder** (`--output-dir DIR`): finished exports are also copied there, in a folder per document.
+- **Leave out of exports**: page headers, headings, footnotes or margin notes. Can be changed after a run, without
+  reading the pages again.
 - There is no login. The app only listens on your own computer unless you change `--host`.
 - The same actions are available over HTTP; see **Parse config → API** in the page.
+
+### Desktop app
+
+The same interface as an app for macOS, Windows and Linux, with the models included, so it needs no Python and no
+connection. Installers are attached to each run of the **Desktop app** workflow; to build your own, see
+[desktop/README.md](desktop/README.md). They are not code-signed, so on first start:
+
+- macOS: open it once, then allow it in System Settings → Privacy & Security → Open Anyway.
+- Windows: More info → Run anyway.
+- Linux: prefer the `.deb`; for the AppImage, run `chmod +x` on it first.
 
 ### Python
 

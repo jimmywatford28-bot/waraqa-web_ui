@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import itertools
 import json
 import logging
 import os
@@ -13,14 +15,15 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
-from ..book.convert import BOOK_MODELS, ModelPaths, load_models_from_paths, resolve_model_paths
+from ..book.convert import BOOK_MODELS, ModelPaths, load_models_from_paths
 from ..book.export import DEFAULT_PAGE_SEPARATOR
+from ..book.roles import Role
 from ..book.source import IMAGE_SUFFIXES, iter_pages, parse_page_range
-from ..ocr import AUX_HUB_REPO, DEFAULT_VERSION, HUB_REPO, LINE_FINDER, Waraqa
+from ..ocr import AUX_HUB_REPO, DEFAULT_VERSION, HUB_REPO, LINE_FINDER, Waraqa, hub_config
 from . import engine
 
 log = logging.getLogger(__name__)
@@ -31,6 +34,13 @@ MAX_PAGE = 100_000
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 RESUMABLE = {"paused", "failed", "completed_with_errors"}
 OUTPUT_ORDER = ("book.epub", "book.docx", "searchable.pdf", "book.md", "book.html", "book.txt", "book.jsonl")
+EXCLUDABLE = {
+    "exclude_headers": Role.HEADER,
+    "exclude_headings": Role.HEADING,
+    "exclude_footnotes": Role.FOOTNOTE,
+    "exclude_marginalia": Role.MARGINALIA,
+}
+EXPORT_SETTINGS = (*EXCLUDABLE, "page_breaks", "page_separator")  # can change without reading the pages again
 LINE_OUTPUTS = ("lines.txt", "lines.jsonl")
 
 
@@ -38,9 +48,13 @@ class BadRequest(ValueError):
     """The request cannot be carried out; the message is shown to the user."""
 
 
+class ModelsUnavailable(RuntimeError):
+    """No document of the job can be read."""
+
+
 @dataclass(frozen=True)
 class ModelOptions:
-    """Local model files given on the command line."""
+    """Local model files."""
 
     model_dir: Path | None = None
     model: Path | None = None
@@ -61,6 +75,14 @@ class Settings:
     layout_threshold: float = 0.3
     crop: bool = True
     split: bool = True
+    exclude_headers: bool = False
+    exclude_headings: bool = False
+    exclude_footnotes: bool = False
+    exclude_marginalia: bool = False
+
+    @property
+    def excluded_roles(self) -> set[Role]:
+        return {role for name, role in EXCLUDABLE.items() if getattr(self, name)}
 
     @classmethod
     def parse(cls, raw: object) -> Settings:
@@ -99,31 +121,55 @@ class Settings:
             raise BadRequest(str(exc)) from exc
 
 
+def _hub_repos(auxiliary: bool) -> tuple[str, ...]:
+    return (HUB_REPO, AUX_HUB_REPO) if auxiliary else (HUB_REPO,)
+
+
 def _find_model(name: str, options: ModelOptions, *, auxiliary: bool) -> str | None:
     """Path of a model file already on this computer. Never uses the network."""
     from huggingface_hub import try_to_load_from_cache
 
-    if options.model_dir is not None and (options.model_dir / name).is_file():
-        return str(options.model_dir / name)
-    for repo in (HUB_REPO, AUX_HUB_REPO) if auxiliary else (HUB_REPO,):
-        if isinstance(found := try_to_load_from_cache(repo, name), str):
-            return found
+    if (folder := options.model_dir) is not None:
+        # The layout of the model repository, or all files directly in the folder.
+        for path in (folder / name, folder / Path(name).name):
+            if path.is_file():
+                return str(path)
+    for cache in (None, folder) if folder is not None else (None,):
+        for repo in _hub_repos(auxiliary):
+            if isinstance(found := try_to_load_from_cache(repo, name, cache_dir=cache), str):
+                return found
     return None
+
+
+def _download_model(name: str, options: ModelOptions, *, auxiliary: bool) -> str:
+    """Download into the chosen models folder when it can be written, else into the Hugging Face cache."""
+    from huggingface_hub import hf_hub_download
+
+    folder = options.model_dir if options.model_dir and os.access(options.model_dir, os.W_OK) else None
+    repos = _hub_repos(auxiliary)
+    for repo in repos[:-1]:
+        try:
+            return hf_hub_download(repo, name, local_dir=folder)
+        except Exception:
+            log.info("%s is not available from %s", name, repo)
+    return hf_hub_download(repos[-1], name, local_dir=folder)
+
+
+def model_names(settings: Settings) -> dict[str, str]:
+    names = {"reader": f"models/{settings.version}.onnx"}
+    if settings.mode == "lines":
+        return names | {"lines": LINE_FINDER}
+    return names | {k: v for k, v in BOOK_MODELS.items() if k != "english" or settings.english}
 
 
 def model_files(settings: Settings, options: ModelOptions) -> dict[str, str | None]:
     """Local path of every model file the settings need, or None where it would be downloaded."""
-    names = {"reader": f"models/{settings.version}.onnx"}
-    if settings.mode == "lines":
-        names["lines"] = LINE_FINDER
-    else:
-        names |= {k: v for k, v in BOOK_MODELS.items() if k != "english" or settings.english}
     given = {"reader": options.model, "layout": options.layout_model}
     return {
         key: (str(path) if path.is_file() else None)
         if (path := given.get(key)) is not None
         else _find_model(name, options, auxiliary=key != "reader")
-        for key, name in names.items()
+        for key, name in model_names(settings).items()
     }
 
 
@@ -137,18 +183,32 @@ def safe_name(name: str) -> str:
     return (stem or "document") + suffix
 
 
+def safe_title(title: str) -> str:
+    return re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", title).strip(" .")[:80].strip(" .") or "document"
+
+
+def output_name(title: str, name: str) -> str:
+    """Name of an export outside the app: the document's title instead of ``book``."""
+    return safe_title(title) + ("-searchable.pdf" if name == "searchable.pdf" else Path(name).suffix)
+
+
 class JobStore:
-    def __init__(self, root: Path, options: ModelOptions | None = None) -> None:
+    def __init__(self, root: Path, options: ModelOptions | None = None, output_dir: Path | None = None) -> None:
         self.root = root.expanduser().resolve() / "jobs"
         self.root.mkdir(parents=True, exist_ok=True)
-        self.options = options or ModelOptions()
+        self._default_options = options or ModelOptions()
+        self._default_output = output_dir.expanduser().resolve() if output_dir else None
+        self.folders = {"model_dir": "", "output_dir": ""}  # chosen in the page; empty: the command line's
+        with contextlib.suppress(OSError, ValueError):
+            saved = json.loads(self._folders_file.read_text(encoding="utf-8"))
+            self.folders |= {k: saved[k] for k in self.folders if isinstance(saved.get(k), str)}
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._stop: set[str] = set()
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._cache: tuple[object, Any] | None = None
-        self._paths: dict[tuple[str, bool], ModelPaths] = {}
+        self._not_offered: set[tuple[str, Path | None]] = set()
         self._load_saved()
 
     # ---------------------------------------------------------------- lifecycle
@@ -179,6 +239,78 @@ class JobStore:
         self._queue.put(None)
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+    # ---------------------------------------------------------------- folders
+
+    @property
+    def _folders_file(self) -> Path:
+        return self.root.parent / "folders.json"
+
+    @property
+    def options(self) -> ModelOptions:
+        if not self.folders["model_dir"]:
+            return self._default_options
+        return replace(self._default_options, model_dir=Path(self.folders["model_dir"]))
+
+    @property
+    def output_dir(self) -> Path | None:
+        return Path(self.folders["output_dir"]) if self.folders["output_dir"] else self._default_output
+
+    def set_folders(self, raw: object) -> None:
+        if not isinstance(raw, dict) or not set(raw) <= set(self.folders):
+            raise BadRequest("expected model_dir and output_dir")
+        chosen = dict(self.folders)
+        for key, value in raw.items():
+            if not isinstance(value, str) or "\x00" in value:
+                raise BadRequest(f"invalid {key}")
+            value = value.strip().strip('"')
+            if value:
+                path = Path(value).expanduser()
+                if not path.is_absolute():
+                    raise BadRequest(f"give the full path of the folder: {value}")
+                try:
+                    if key == "output_dir":
+                        path.mkdir(parents=True, exist_ok=True)
+                    if not path.is_dir():
+                        raise BadRequest(f"folder not found: {path}")
+                    if key == "output_dir" and not os.access(path, os.W_OK):
+                        raise BadRequest(f"files cannot be saved in this folder: {path}")
+                except OSError as exc:
+                    raise BadRequest(f"this folder cannot be used: {path} ({exc.strerror})") from exc
+                value = str(path.resolve())
+            chosen[key] = value
+        with self._lock:
+            partial = self._folders_file.with_suffix(".tmp")
+            partial.write_text(json.dumps(chosen, ensure_ascii=False), encoding="utf-8")
+            os.replace(partial, self._folders_file)
+            self.folders = chosen
+
+    def _publish(self, job: dict[str, Any], k: int, doc: dict[str, Any]) -> None:
+        """Copy the exports to the chosen output folder, in a folder of their own that is reused on updates."""
+        target = self.output_dir
+        out = self.doc_dir(job["id"], k) / "out"
+        wanted = [n for n in (*OUTPUT_ORDER, *LINE_OUTPUTS) if (out / n).is_file()]
+        if target is None or not wanted:
+            return
+        try:
+            folder = Path(doc["folder"]) if doc.get("folder") else None
+            if folder is None or folder.parent != target or not folder.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                title = safe_title(doc["name"])
+                for n in itertools.count(1):
+                    folder = target / (title if n == 1 else f"{title} ({n})")
+                    with contextlib.suppress(FileExistsError):
+                        folder.mkdir()
+                        break
+                self._update(job, doc, folder=str(folder))
+            for name in wanted:
+                shutil.copyfile(out / name, folder / output_name(doc["name"], name))
+            if (out / "assets").is_dir():
+                shutil.copytree(out / "assets", folder / "assets", dirs_exist_ok=True)
+        except OSError as exc:
+            log.exception("exports of %s could not be copied", doc["name"])
+            reason = exc.strerror or type(exc).__name__
+            self._update(job, doc, error=f"The files could not be saved in {target} ({reason}).")
 
     # ---------------------------------------------------------------- requests
 
@@ -266,6 +398,24 @@ class JobStore:
         self._queue.put(job_id)
         return self.snapshot(job_id)
 
+    def export(self, job_id: str, raw: object) -> dict[str, Any]:
+        """Make the exports of a finished job again with other export settings, from the saved pages."""
+        if not isinstance(raw, dict) or not set(raw) <= set(EXPORT_SETTINGS):
+            raise BadRequest(f"only these settings can change: {', '.join(EXPORT_SETTINGS)}")
+        with self._lock:
+            job = self._get(job_id)
+            if job["settings"]["mode"] != "book" or job["status"] not in ("complete", "completed_with_errors"):
+                raise BadRequest("only finished book jobs can be exported again")
+            job["settings"] = asdict(Settings.parse({**job["settings"], **raw}))
+            self._stop.discard(job_id)
+            job.update(status="queued", message="")
+            for doc in job["docs"]:
+                if doc["status"] == "complete":
+                    doc.update(status="queued", error="")
+            self._save(job)
+        self._queue.put(job_id)
+        return self.snapshot(job_id)
+
     def delete(self, job_id: str) -> None:
         with self._lock:
             if self._get(job_id)["status"] in ("queued", "running"):
@@ -313,9 +463,13 @@ class JobStore:
 
     def page_record(self, job_id: str, doc: int, page_id: str) -> Path:
         """Final record of a page (after the whole-book corrections) when there is one, else its checkpoint."""
-        folder = self.doc_dir(job_id, doc)
-        final = folder / "out" / "pages" / f"{page_id}.json"
-        return final if final.is_file() else engine.checkpoint(folder / "work", page_id)
+        work = self.doc_dir(job_id, doc) / "work"
+        final = work / "final" / f"{page_id}.json"
+        return final if final.is_file() else engine.checkpoint(work, page_id)
+
+    def excluded_roles(self, job_id: str) -> set[Role]:
+        with self._lock:
+            return Settings(**self._get(job_id)["settings"]).excluded_roles
 
     # ---------------------------------------------------------------- background thread
 
@@ -358,36 +512,59 @@ class JobStore:
                     doc["status"] = "paused"
             self._update(job, status="paused", message="")
 
-    def _models(self, key: object, load: Callable[[], Any]) -> Any:
-        """Keep the last used models in memory, one set at a time."""
-        if self._cache is None or self._cache[0] != key:
-            self._cache = None
-            self._cache = (key, load())
+    def _models(self, job: dict[str, Any], settings: Settings, load: Callable[[dict[str, str | None]], Any]) -> Any:
+        """Find or download the model files and load them; the last used models stay in memory."""
+        self._update(job, message="loading_models")
+        options = self.options
+        try:
+            files = model_files(settings, options)
+            missing = [k for k, path in files.items() if path is None]
+            if "reader" in missing and options.model is None:
+                hub_config()
+            for key in missing:
+                if (given := {"reader": options.model, "layout": options.layout_model}.get(key)) is not None:
+                    raise FileNotFoundError(given)
+                name = model_names(settings)[key]
+                if (name, options.model_dir) in self._not_offered:
+                    continue
+                try:
+                    files[key] = _download_model(name, options, auxiliary=key != "reader")
+                except Exception:
+                    if key != "tables":  # the only model the pipeline can do without
+                        raise
+                    log.warning("table model not available: tables are read from text positions")
+                    self._not_offered.add((name, options.model_dir))
+            cache_key = (settings.mode, settings.workers > 1, tuple(files.items()))
+            if self._cache is None or self._cache[0] != cache_key:
+                self._cache = None
+                self._cache = (cache_key, load(files))
+        except Exception as exc:
+            log.exception("models could not be loaded")
+            raise ModelsUnavailable(
+                "The OCR models could not be loaded. They are downloaded once from huggingface.co, which needs an "
+                f"internet connection, or read from the models folder. ({type(exc).__name__}: {exc})"
+            ) from exc
+        self._update(job, message="stopping" if job["id"] in self._stop else "")
         return self._cache[1]
 
     def _run(self, job: dict[str, Any]) -> None:
         settings = Settings(**job["settings"])
-        self._update(job, status="running", message="loading_models")
-        try:
-            read = self._line_runner(settings) if settings.mode == "lines" else self._book_runner(settings)
-        except Exception as exc:
-            log.exception("models could not be loaded")
-            raise RuntimeError(
-                "The OCR models could not be loaded. They are downloaded once from huggingface.co, which needs an "
-                f"internet connection; for offline use start with --model-dir. ({type(exc).__name__}: {exc})"
-            ) from exc
-        self._update(job, message="stopping" if job["id"] in self._stop else "")
+        self._update(job, status="running", message="")
+        read = self._read_lines if settings.mode == "lines" else self._read_book
         for k, doc in enumerate(job["docs"]):
-            if doc["status"] == "complete":
+            if doc["status"] != "queued":
                 continue
             if job["id"] in self._stop:
                 break
             self._update(job, doc, status="running", error="")
             try:
-                read(job, k, doc)
+                read(job, k, doc, settings)
+            except ModelsUnavailable:
+                raise
             except Exception as exc:
                 log.exception("document %s failed", doc["name"])
                 self._update(job, doc, status="failed", error=str(exc) or type(exc).__name__)
+            self._publish(job, k, doc)
         states = {d["status"] for d in job["docs"]}
         if states <= {"complete", "failed"}:
             self._stop.discard(job["id"])
@@ -396,113 +573,84 @@ class JobStore:
         else:
             self._pause(job)
 
-    def _book_paths(self, settings: Settings) -> ModelPaths:
-        """Complete local files are used as they are: asking the hub about each one takes minutes when offline."""
-        local = model_files(settings, self.options)
-        if all(local.values()):
-            return ModelPaths(**local)  # type: ignore[arg-type]
-        key = (settings.version, settings.english)
-        if key not in self._paths:
-            self._paths[key] = resolve_model_paths(
-                version=settings.version,
-                model_dir=self.options.model_dir,
-                reader_path=self.options.model,
-                layout_path=self.options.layout_model,
-                english=settings.english,
-            )
-        return self._paths[key]
+    def _read_book(self, job: dict[str, Any], k: int, doc: dict[str, Any], settings: Settings) -> None:
+        work = self.doc_dir(job["id"], k) / "work"
+        inputs = [self.root / job["id"] / f for f in doc["files"]]
+        tasks = engine.plan(inputs, settings.page_list(), work)
+        pages = [{"id": t.page_id, "source": Path(t.path).name, "number": t.number} for t in tasks]
+        saved = [t.page_id for t in tasks if engine.checkpoint(work, t.page_id).is_file()]
+        self._update(job, doc, pages=pages, done=saved)
 
-    def _book_runner(self, settings: Settings) -> Callable[[dict[str, Any], int, dict[str, Any]], None]:
-        paths = self._book_paths(settings)
-        models = None
-        if settings.workers == 1:
-            models = self._models(paths, lambda: load_models_from_paths(paths))
-            engine.set_layout_threshold(models, settings.layout_threshold)
+        def done(page_id: str) -> None:
+            with self._lock:
+                doc["done"].append(page_id)
+                self._save(job)
 
-        def read(job: dict[str, Any], k: int, doc: dict[str, Any]) -> None:
-            work = self.doc_dir(job["id"], k) / "work"
-            inputs = [self.root / job["id"] / f for f in doc["files"]]
-            tasks = engine.plan(inputs, settings.page_list(), work)
-            pages = [{"id": t.page_id, "source": Path(t.path).name, "number": t.number} for t in tasks]
-            saved = [t.page_id for t in tasks if engine.checkpoint(work, t.page_id).is_file()]
-            self._update(job, doc, pages=pages, done=saved)
+        def stopping() -> bool:
+            return job["id"] in self._stop
 
-            def done(page_id: str) -> None:
-                with self._lock:
-                    doc["done"].append(page_id)
-                    self._save(job)
+        def load(files: dict[str, str | None]) -> Any:
+            paths = ModelPaths(**{"english": None, **files})  # type: ignore[arg-type]
+            return paths if settings.workers > 1 else load_models_from_paths(paths)
 
-            def stopping() -> bool:
-                return job["id"] in self._stop
-
-            todo = [t for t in tasks if t.page_id not in set(saved)]
-            try:
-                if models is not None:
-                    engine.run_pages(todo, models, done=done, stopping=stopping)
-                elif todo:
+        already = set(saved)
+        todo = [t for t in tasks if t.page_id not in already]
+        try:
+            if todo:
+                models = self._models(job, settings, load)
+                if settings.workers > 1:
                     engine.run_pages_parallel(
-                        todo, paths, settings.layout_threshold, settings.workers, done=done, stopping=stopping
+                        todo, models, settings.layout_threshold, settings.workers, done=done, stopping=stopping
                     )
-            finally:
-                finished = [p["id"] for p in pages if p["id"] in set(doc["done"])]
-                if finished:  # also after a pause or an error, so finished pages can be downloaded
-                    engine.assemble(
-                        work,
-                        self.doc_dir(job["id"], k) / "out",
-                        finished,
-                        doc["name"],
-                        page_breaks=settings.page_breaks,
-                        separator=settings.page_separator,
-                    )
-            self._update(job, doc, status="complete" if len(finished) == len(pages) else "paused")
-
-        return read
-
-    def _line_runner(self, settings: Settings) -> Callable[[dict[str, Any], int, dict[str, Any]], None]:
-        def load() -> Waraqa:
-            local = model_files(settings, self.options)
-            custom = self.options.model or self.options.model_dir
-            if local["reader"] and (local["lines"] or custom):
-                return Waraqa(local["reader"], lines=local["lines"])
-            if self.options.model:
-                raise FileNotFoundError(self.options.model)
-            return Waraqa.from_hub(settings.version)
-
-        ocr = self._models(("lines", settings.version), load)
-
-        def read(job: dict[str, Any], k: int, doc: dict[str, Any]) -> None:
-            folder = self.doc_dir(job["id"], k)
-            for name in ("work/previews", "work/pages", "out"):
-                (folder / name).mkdir(parents=True, exist_ok=True)
-            ids = [f"p{n:04d}" for n in range(1, len(doc["files"]) + 1)]
-            self._update(
-                job, doc, pages=[{"id": i, "source": Path(f).name, "number": None} for i, f in zip(ids, doc["files"])]
-            )
-            for page_id, file in zip(ids, doc["files"]):
-                if page_id in doc["done"]:
-                    continue
-                if job["id"] in self._stop:
-                    break
-                path = self.root / job["id"] / file
-                image = next(iter_pages(path)).image
-                result = ocr.recognize([image], crop=settings.crop, split=settings.split)[0]
-                engine.save_preview(image, folder / "work/previews" / f"{page_id}.jpg")
-                record = {"file": path.name, "text": result.text, "confidence": round(result.confidence, 4)}
-                engine.checkpoint(folder / "work", page_id).write_text(
-                    json.dumps(record, ensure_ascii=False), encoding="utf-8"
+                else:
+                    engine.set_layout_threshold(models, settings.layout_threshold)
+                    engine.run_pages(todo, models, done=done, stopping=stopping)
+        finally:
+            finished = [p["id"] for p in pages if p["id"] in set(doc["done"])]
+            if finished:  # also after a pause or an error, so finished pages can be downloaded
+                engine.assemble(
+                    work,
+                    self.doc_dir(job["id"], k) / "out",
+                    finished,
+                    doc["name"],
+                    page_breaks=settings.page_breaks,
+                    separator=settings.page_separator,
+                    exclude=settings.excluded_roles,
                 )
-                with self._lock:
-                    doc["done"].append(page_id)
-                    self._save(job)
-            records = [
-                json.loads(engine.checkpoint(folder / "work", i).read_text(encoding="utf-8"))
-                for i in ids
-                if i in doc["done"]
-            ]
-            (folder / "out/lines.txt").write_text("".join(r["text"] + "\n" for r in records), encoding="utf-8")
-            (folder / "out/lines.jsonl").write_text(
-                "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8"
-            )
-            self._update(job, doc, status="complete" if len(records) == len(ids) else "paused")
+        self._update(job, doc, status="complete" if len(finished) == len(pages) else "paused")
 
-        return read
+    def _read_lines(self, job: dict[str, Any], k: int, doc: dict[str, Any], settings: Settings) -> None:
+        folder = self.doc_dir(job["id"], k)
+        for name in ("work/previews", "work/pages", "out"):
+            (folder / name).mkdir(parents=True, exist_ok=True)
+        ids = [f"p{n:04d}" for n in range(1, len(doc["files"]) + 1)]
+        self._update(
+            job, doc, pages=[{"id": i, "source": Path(f).name, "number": None} for i, f in zip(ids, doc["files"])]
+        )
+        ocr = self._models(job, settings, lambda files: Waraqa(files["reader"], lines=files["lines"]))
+        for page_id, file in zip(ids, doc["files"]):
+            if page_id in doc["done"]:
+                continue
+            if job["id"] in self._stop:
+                break
+            path = self.root / job["id"] / file
+            image = next(iter_pages(path)).image
+            result = ocr.recognize([image], crop=settings.crop, split=settings.split)[0]
+            engine.save_preview(image, folder / "work/previews" / f"{page_id}.jpg")
+            record = {"file": path.name, "text": result.text, "confidence": round(result.confidence, 4)}
+            engine.checkpoint(folder / "work", page_id).write_text(
+                json.dumps(record, ensure_ascii=False), encoding="utf-8"
+            )
+            with self._lock:
+                doc["done"].append(page_id)
+                self._save(job)
+        records = [
+            json.loads(engine.checkpoint(folder / "work", i).read_text(encoding="utf-8"))
+            for i in ids
+            if i in doc["done"]
+        ]
+        (folder / "out/lines.txt").write_text("".join(r["text"] + "\n" for r in records), encoding="utf-8")
+        (folder / "out/lines.jsonl").write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8"
+        )
+        self._update(job, doc, status="complete" if len(records) == len(ids) else "paused")

@@ -7,9 +7,14 @@ import contextlib
 import ipaddress
 import json
 import logging
+import multiprocessing
+import os
 import re
 import shutil
+import sys
 import tempfile
+import threading
+import time
 import zipfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -29,7 +34,18 @@ from starlette.staticfiles import StaticFiles
 from .. import __version__
 from ..book.export import DEFAULT_PAGE_SEPARATOR
 from . import engine
-from .jobs import MAX_WORKERS, SUFFIXES, VERSIONS, BadRequest, JobStore, ModelOptions, Settings, model_files
+from .jobs import (
+    MAX_WORKERS,
+    SUFFIXES,
+    VERSIONS,
+    BadRequest,
+    JobStore,
+    ModelOptions,
+    Settings,
+    model_files,
+    output_name,
+    safe_title,
+)
 
 STATIC = Path(__file__).parent / "static"
 PAGE_ID = re.compile(r"p\d{4,}")
@@ -90,8 +106,14 @@ def config(request: Request) -> Response:
             "suffixes": sorted(SUFFIXES),
             "page_separator": DEFAULT_PAGE_SEPARATOR,
             "data_dir": str(_store(request).root.parent),
+            "folders": _store(request).folders,
+            "folders_editable": request.app.state.folders_editable,
         }
     )
+
+
+def _folder_of(path: str | None) -> str:
+    return str(Path(path).parent) if path else ""
 
 
 def models(request: Request) -> Response:
@@ -107,6 +129,20 @@ def models(request: Request) -> Response:
     return JSONResponse(
         {"ready": all(files.values()), "files": [{"name": name, "ready": bool(path)} for name, path in files.items()]}
     )
+
+
+async def set_folders(request: Request) -> Response:
+    if not request.app.state.folders_editable:
+        raise HTTPException(403, "folders can only be changed when the app listens on this computer only")
+    await run_in_threadpool(_store(request).set_folders, await _json(request))
+    return JSONResponse(_store(request).folders)
+
+
+async def _json(request: Request) -> object:
+    try:
+        return await request.json()
+    except ValueError as exc:
+        raise BadRequest("the request is not valid JSON") from exc
 
 
 def list_jobs(request: Request) -> Response:
@@ -145,6 +181,11 @@ def resume_job(request: Request) -> Response:
     return JSONResponse(_store(request).resume(request.path_params["job"]))
 
 
+async def export_job(request: Request) -> Response:
+    settings = await _json(request)
+    return JSONResponse(await run_in_threadpool(_store(request).export, request.path_params["job"], settings))
+
+
 def delete_job(request: Request) -> Response:
     _store(request).delete(request.path_params["job"])
     return Response(status_code=204)
@@ -166,7 +207,7 @@ def page(request: Request) -> Response:
     record = json.loads(path.read_text(encoding="utf-8"))
     if "lines" not in record:  # line mode
         raise HTTPException(404)
-    item = engine.Page.from_dict(record)
+    item = engine.leave_out(engine.Page.from_dict(record), _store(request).excluded_roles(request.path_params["job"]))
     if kind == "html":
         return HTMLResponse(engine.page_html(item), headers={"content-security-policy": DOCUMENT_CSP})
     if kind == "md":
@@ -194,16 +235,11 @@ def output(request: Request) -> Response:
     response = _file(_doc_dir(request) / "out", name)
     if "download" in request.query_params:
         title = _store(request).snapshot(request.path_params["job"])["docs"][request.path_params["doc"]]["name"]
-        suffix = "-searchable.pdf" if name == "searchable.pdf" else Path(name).suffix
-        nice = FileResponse(_doc_dir(request) / "out" / name, filename=_safe_title(title) + suffix)
+        nice = FileResponse(_doc_dir(request) / "out" / name, filename=output_name(title, name))
         response.headers["content-disposition"] = nice.headers["content-disposition"]
     elif Path(name).suffix in (".md", ".txt", ".jsonl"):
         response.headers["content-type"] = "text/plain; charset=utf-8"
     return response
-
-
-def _safe_title(title: str) -> str:
-    return re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", title).strip(" .")[:80] or "document"
 
 
 def archive(request: Request) -> Response:
@@ -217,7 +253,7 @@ def archive(request: Request) -> Response:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
             for k, doc in enumerate(job["docs"]):
                 out = store.doc_dir(job_id, k) / "out"
-                folder = f"{k + 1:02d}-{_safe_title(doc['name'])}"
+                folder = f"{k + 1:02d}-{safe_title(doc['name'])}"
                 for file in sorted(out.rglob("*")):
                     if file.is_file():
                         zf.write(file, f"{folder}/{file.relative_to(out).as_posix()}")
@@ -240,7 +276,9 @@ def _http_error(_request: Request, exc: Exception) -> Response:
     return JSONResponse({"detail": exc.detail}, exc.status_code)
 
 
-def create_app(store: JobStore, allowed_hosts: Sequence[str] = ("127.0.0.1", "localhost")) -> Starlette:
+def create_app(
+    store: JobStore, allowed_hosts: Sequence[str] = ("127.0.0.1", "localhost"), *, folders_editable: bool = True
+) -> Starlette:
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette):
         store.start()
@@ -254,12 +292,14 @@ def create_app(store: JobStore, allowed_hosts: Sequence[str] = ("127.0.0.1", "lo
             Route("/", index),
             Route("/api/config", config),
             Route("/api/models", models),
+            Route("/api/folders", set_folders, methods=["PUT"]),
             Route("/api/jobs", list_jobs, methods=["GET"]),
             Route("/api/jobs", create_job, methods=["POST"]),
             Route(job, get_job, methods=["GET"]),
             Route(job, delete_job, methods=["DELETE"]),
             Route(job + "/stop", stop_job, methods=["POST"]),
             Route(job + "/resume", resume_job, methods=["POST"]),
+            Route(job + "/export", export_job, methods=["POST"]),
             Route(job + "/results.zip", archive),
             Route(doc + "/pages/assets/{name}", page_asset),
             Route(doc + "/pages/{page}.{kind}", page),
@@ -272,6 +312,7 @@ def create_app(store: JobStore, allowed_hosts: Sequence[str] = ("127.0.0.1", "lo
         lifespan=lifespan,
     )
     app.state.store = store
+    app.state.folders_editable = folders_editable
     return app
 
 
@@ -292,6 +333,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--model", type=Path, help="path to a local reader .onnx model")
     parser.add_argument("--layout-model", type=Path, help="path to a local turath layout .onnx model")
     parser.add_argument("--model-dir", type=Path, help="directory containing local models/ and book/ ONNX files")
+    parser.add_argument("--output-dir", type=Path, help="also copy finished exports to this folder")
+    parser.add_argument("--exit-with-parent", action="store_true", help=argparse.SUPPRESS)  # desktop app
     args = parser.parse_args(argv)
 
     import uvicorn
@@ -301,12 +344,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not loopback:
         logging.warning("listening on %s: anyone who can reach this address can use the app (no login)", args.host)
     hosts = args.allowed_host or (["127.0.0.1", "localhost", args.host] if loopback else ["*"])
-    store = JobStore(args.data, ModelOptions(args.model_dir, args.model, args.layout_model))
+    store = JobStore(args.data, ModelOptions(args.model_dir, args.model, args.layout_model), args.output_dir)
     if args.open:
-        import threading
         import webbrowser
 
         shown = args.host if loopback else "127.0.0.1"
         threading.Timer(1.0, webbrowser.open, [f"http://{shown}:{args.port}"]).start()
-    uvicorn.run(create_app(store, hosts), host=args.host, port=args.port, log_level="warning")
+    app = create_app(store, hosts, folders_editable=loopback)
+    server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
+    if args.exit_with_parent:
+        threading.Thread(target=_exit_with_parent, args=(server,), daemon=True).start()
+    server.run()
     return 0
+
+
+def _exit_with_parent(server) -> None:
+    """The desktop app holds our standard input open; it closes when the app quits, however that happens."""
+    while sys.stdin.buffer.read(1024):
+        pass
+    server.should_exit = True
+    time.sleep(6)  # finish the running page if that is quick; saved pages are kept either way
+    for child in multiprocessing.active_children():
+        child.terminate()
+    os._exit(0)

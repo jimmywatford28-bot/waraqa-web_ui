@@ -57,9 +57,10 @@ class Couplets:
 def client(tmp_path, monkeypatch):
     Lines.gate, Lines.calls = None, 0
     monkeypatch.setattr(jobs, "_find_model", lambda *_a, **_kw: None)
-    monkeypatch.setattr(jobs, "resolve_model_paths", lambda **_kw: "paths")
+    monkeypatch.setattr(jobs, "_download_model", lambda name, *_a, **_kw: name)
+    monkeypatch.setattr(jobs, "hub_config", lambda: {})
     monkeypatch.setattr(jobs, "load_models_from_paths", lambda _p: Models(Reader(), Lines(), Layout(), Couplets()))
-    monkeypatch.setattr(jobs.Waraqa, "from_hub", classmethod(lambda cls, _version: Reader()))
+    monkeypatch.setattr(jobs, "Waraqa", lambda *_a, **_kw: Reader())
     with TestClient(create_app(jobs.JobStore(tmp_path)), base_url="http://127.0.0.1") as c:
         yield c
 
@@ -172,7 +173,7 @@ def test_model_failure_is_reported_and_resumable(client, monkeypatch):
     monkeypatch.setattr(jobs, "load_models_from_paths", fail)
     job_id = post(client, [("a.png", encoded("PNG"))]).json()["id"]
     job = wait(client, job_id)
-    assert job["status"] == "failed" and "offline" in job["message"] and "--model-dir" in job["message"]
+    assert job["status"] == "failed" and "offline" in job["message"] and "models folder" in job["message"]
     monkeypatch.setattr(jobs, "load_models_from_paths", working)
     client.post(f"/api/jobs/{job_id}/resume")
     assert wait(client, job_id)["status"] == "complete"
@@ -235,14 +236,72 @@ def test_page_and_static_files_are_served(client):
     assert {f["name"] for f in client.get("/api/models?mode=lines").json()["files"]} == {"reader", "lines"}
 
 
-def test_complete_local_models_are_used_without_the_network(tmp_path, monkeypatch):
-    for name in ("models/v1.onnx", *jobs.BOOK_MODELS.values()):
-        (tmp_path / name).parent.mkdir(exist_ok=True)
-        (tmp_path / name).touch()
-    monkeypatch.setattr(jobs, "resolve_model_paths", lambda **_kw: pytest.fail("asked the hub"))
-    store = jobs.JobStore(tmp_path / "data", jobs.ModelOptions(model_dir=tmp_path))
-    paths = store._book_paths(jobs.Settings(version="v1"))
-    assert paths.reader == str(tmp_path / "models/v1.onnx") and paths.tables == str(tmp_path / "book/tables.onnx")
+def test_headings_can_be_left_out_without_reading_again(client, monkeypatch):
+    monkeypatch.setattr(
+        Layout,
+        "detect",
+        lambda *_a: [Region("section_header", (0, 30, 400, 80), 0.9), Region("text", (0, 90, 400, 190), 0.9)],
+    )
+    monkeypatch.setattr(
+        Reader,
+        "recognize",
+        lambda _s, images, **_kw: [Recognition(t, t, 0.9) for t in ("عنوان", "أول", "ثان")][: len(images)],
+    )
+    job_id = post(client, [("a.pdf", encoded("PDF"))]).json()["id"]
+    assert wait(client, job_id)["status"] == "complete"
+    base = f"/api/jobs/{job_id}/docs/0"
+    outputs = ("book.md", "book.html", "book.txt", "book.jsonl")
+    assert all("عنوان" in client.get(f"{base}/files/{name}").text for name in outputs)
+    calls = Lines.calls
+
+    assert client.post(f"/api/jobs/{job_id}/export", json={"exclude_headings": True}).status_code == 200
+    assert wait(client, job_id)["status"] == "complete"
+    for name in outputs:
+        text = client.get(f"{base}/files/{name}").text
+        assert "عنوان" not in text and "أول" in text
+    assert "عنوان" not in client.get(f"{base}/pages/p0001.md").text
+    assert client.get(f"{base}/pages/p0001.json").json()["lines"][0]["role"] == "heading"
+
+    client.post(f"/api/jobs/{job_id}/export", json={"exclude_headings": False})
+    wait(client, job_id)
+    assert "عنوان" in client.get(f"{base}/files/book.md").text
+    assert Lines.calls == calls
+    assert client.post(f"/api/jobs/{job_id}/export", json={"pages": "1"}).status_code == 400
+
+
+def test_exports_are_copied_to_the_output_folder(client, tmp_path):
+    chosen = tmp_path / "نتائج"
+    assert client.put("/api/folders", json={"output_dir": str(chosen)}).json()["output_dir"] == str(chosen)
+    (chosen / "a").mkdir()  # someone else's folder of the same name is left alone
+    job = wait(client, post(client, [("a.png", encoded("PNG"))]).json()["id"])
+    folder = chosen / "a (2)"
+    assert job["docs"][0]["folder"] == str(folder)
+    assert {p.name for p in folder.iterdir()} == {"a.epub", "a.docx", "a.md", "a.html", "a.txt", "a.jsonl", "assets"}
+    client.post(f"/api/jobs/{job['id']}/export", json={"page_breaks": True})
+    assert wait(client, job["id"])["docs"][0]["folder"] == str(folder)
+    assert not list((chosen / "a").iterdir()) and len(list(chosen.iterdir())) == 2
+
+
+def test_folder_choice_is_checked_and_remembered(client, tmp_path):
+    for bad in ({"model_dir": str(tmp_path / "none")}, {"output_dir": "relative"}, {"other": "x"}, {"model_dir": 1}):
+        assert client.put("/api/folders", json=bad).status_code == 400
+    client.put("/api/folders", json={"model_dir": str(tmp_path)})
+    assert jobs.JobStore(tmp_path).options.model_dir == tmp_path
+    client.put("/api/folders", json={"model_dir": ""})
+    assert jobs.JobStore(tmp_path).options.model_dir is None
+    client.app.state.folders_editable = False
+    assert client.put("/api/folders", json={"model_dir": ""}).status_code == 403
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_models_are_found_in_the_chosen_folder(tmp_path, flat):
+    names = jobs.model_names(jobs.Settings(version="v1"))
+    for name in names.values():
+        path = tmp_path / (name.split("/")[-1] if flat else name)
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+    found = jobs.model_files(jobs.Settings(version="v1"), jobs.ModelOptions(model_dir=tmp_path))
+    assert found.keys() == names.keys() and all(str(p).startswith(str(tmp_path)) for p in found.values())
 
 
 def test_cli_web_command(monkeypatch):
