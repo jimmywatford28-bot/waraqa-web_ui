@@ -64,26 +64,34 @@ jobs:
           path: desktop/build/models
       - name: Build the OCR server
         run: |
+          exec > >(tee step.log) 2>&1
           pip install "..[web]" "pyinstaller>=6.11,<7"
           pyinstaller --noconfirm waraqa-backend.spec --distpath build --workpath build/work
       - name: Build the installers
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
+          exec > >(tee step.log) 2>&1
           npm ci
           version=$(python -c "import waraqa; print(waraqa.__version__)")
           npm run dist -- -c.extraMetadata.version="$version"
       - name: Read a real scan with the packaged server
         env:
           PYTHONIOENCODING: utf-8
-        run: python smoke_backend.py "${{ matrix.resources }}/backend/waraqa-backend${{ runner.os == 'Windows' && '.exe' || '' }}" "${{ matrix.resources }}/models"
+        timeout-minutes: 15
+        run: |
+          exec > >(tee step.log) 2>&1
+          python -u smoke_backend.py "${{ matrix.resources }}/backend/waraqa-backend${{ runner.os == 'Windows' && '.exe' || '' }}" "${{ matrix.resources }}/models"
       - name: Open the packaged app
         timeout-minutes: 5
         run: |
           run=()
           if [ "$RUNNER_OS" = Linux ]; then run=(xvfb-run -a); fi
-          "${run[@]}" "${{ matrix.app }}" --smoke-test 2>&1 | tee smoke.log
-          grep "smoke test passed" smoke.log
+          "${run[@]}" "${{ matrix.app }}" --smoke-test 2>&1 | tee step.log
+          grep "smoke test passed" step.log
+      - name: Show the end of the failed step on the run page
+        if: failure()
+        run: python -c "import pathlib; t = pathlib.Path('step.log').read_bytes().decode('utf-8', 'replace')[-3500:]; print(('::error::' + t.replace('%', '%25').replace('\r', '').replace('\n', '%0A')).encode('ascii', 'replace').decode())"
       - uses: actions/upload-artifact@v4
         with:
           name: Waraqa-${{ matrix.name }}

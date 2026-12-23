@@ -360,8 +360,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _exit_with_parent(server) -> None:
     """The desktop app holds our standard input open; it closes when the app quits, however that happens."""
-    while sys.stdin.buffer.read(1024):
-        pass
+    if sys.platform == "win32":
+        # A pending read on the pipe would hang the worker processes that start meanwhile, so look at it instead.
+        import _winapi
+        import msvcrt
+
+        pipe = msvcrt.get_osfhandle(sys.stdin.fileno())
+        with contextlib.suppress(OSError):
+            while True:
+                _winapi.PeekNamedPipe(pipe, 0)
+                time.sleep(0.5)
+    else:
+        while sys.stdin.buffer.read(1024):
+            pass
     server.should_exit = True
     time.sleep(6)  # finish the running page if that is quick; saved pages are kept either way
     for child in multiprocessing.active_children():

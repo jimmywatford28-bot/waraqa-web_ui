@@ -28,7 +28,7 @@ def wait(job_id):
         if job["status"] not in ("queued", "running"):
             return job
         time.sleep(0.5)
-    raise SystemExit("the job did not finish")
+    raise SystemExit(f"the job did not finish: {ascii(job)}")
 
 
 def post_images(content, settings):
