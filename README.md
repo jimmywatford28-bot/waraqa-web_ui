@@ -90,11 +90,10 @@ the app.
 
 ### Desktop app
 
-The same interface as an app for macOS, Windows and Linux, with the models included, so it needs no Python and no
+The same interface as an app for Windows and Linux, with the models included, so it needs no Python and no
 connection. Installers are on the [releases page](https://github.com/jimmywatford28-bot/waraqa-web_ui/releases); to build your own, see
 [desktop/README.md](desktop/README.md). They are not code-signed, so on first start:
 
-- macOS 15 or later: open it once, then allow it in System Settings → Privacy & Security → Open Anyway.
 - Windows: More info → Run anyway.
 - Linux: prefer the `.deb`; for the AppImage, run `chmod +x` on it first.
 

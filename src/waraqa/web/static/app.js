@@ -112,7 +112,7 @@ function showMode() {
 }
 function showFolders() {
   for (const key of ["model_dir", "output_dir"]) {
-    $(key).value = config.folders[key]; $(key).placeholder = t("folderDefault"); $(key).disabled = !config.folders_editable;
+    $(key).value = $(key).title = config.folders[key]; $(key).placeholder = t("folderDefault"); $(key).disabled = !config.folders_editable;
   }
   document.querySelectorAll("[data-browse]").forEach((b) => { b.hidden = !desktop; });
   $("folderNote").textContent = config.folders_editable ? "" : t("foldersLocked");
