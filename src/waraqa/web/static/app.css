@@ -43,3 +43,4 @@ dialog{margin:0;margin-inline-start:auto;height:100dvh;max-height:none;width:min
 .api{border:1px solid var(--line);border-radius:8px;padding:9px 12px;margin-bottom:8px;font-size:12px}.api code{color:var(--accent);overflow-wrap:anywhere}.api p{color:var(--muted)}
 @media(max-width:1050px){.viewer{grid-template-columns:1fr}.scan,.lines{height:min(60vh,700px)}}
 @media(max-width:800px){.workspace{grid-template-columns:minmax(0,1fr)}.main{order:-1}.shell{padding:16px 12px 32px}.topbar{padding:10px 12px}.line-result{grid-template-columns:minmax(0,1fr)}}
+.export{margin-bottom:14px}.export .choices{display:flex;flex-wrap:wrap;gap:0 22px}.export details{margin-top:10px;font-size:13px}.export summary{cursor:pointer}.export .actions{margin-top:12px}#pane[inert],#bookZip[inert]{opacity:.45}
