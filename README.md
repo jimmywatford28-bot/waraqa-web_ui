@@ -81,6 +81,8 @@ the app.
 - **Models folder** (`--model-dir DIR`): where the `.onnx` files are, in `models/` and `book/` or all in one folder.
   Missing ones are downloaded into it.
 - **Output folder** (`--output-dir DIR`): finished exports are also copied there, in a folder per document.
+- **Correct line types**: right-click a line, in the scan or the text, to make it body text, a heading, a footnote and so
+  on. Shift or Ctrl selects several lines.
 - **Export** tab: once a run is finished, choose what to leave out (page headers, headings, footnotes or margin notes)
   and update the files, as often as you like, without reading the pages again.
 - There is no login. The app only listens on your own computer unless you change `--host`.
@@ -89,7 +91,7 @@ the app.
 ### Desktop app
 
 The same interface as an app for Windows and Linux, with the models included, so it needs no Python and no
-connection. Installers are attached to each run of the **Desktop app** workflow; to build your own, see
+connection. Installers are on the [releases page](https://github.com/jimmywatford28-bot/waraqa-web_ui/releases); to build your own, see
 [desktop/README.md](desktop/README.md). They are not code-signed, so on first start:
 
 - Windows: More info → Run anyway.

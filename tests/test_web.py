@@ -269,6 +269,62 @@ def test_headings_can_be_left_out_without_reading_again(client, monkeypatch):
     assert client.post(f"/api/jobs/{job_id}/export", json={"pages": "1"}).status_code == 400
 
 
+def test_line_roles_can_be_corrected(client, monkeypatch):
+    regions = [Region("section_header", (0, 30, 400, 80), 0.9), Region("text", (0, 90, 400, 190), 0.9)]
+    read = [Recognition(t, t, 0.9) for t in ("عنوان", "أول", "ثان")]
+    monkeypatch.setattr(Layout, "detect", lambda *_a: regions)
+    monkeypatch.setattr(Reader, "recognize", lambda _s, images, **_kw: read[: len(images)])
+    job_id = post(client, [("a.pdf", encoded("PDF"))], exclude_headings=True).json()["id"]
+    assert wait(client, job_id)["status"] == "complete"
+    base, calls = f"/api/jobs/{job_id}/docs/0", Lines.calls
+
+    def change(**roles):
+        return client.patch(f"{base}/pages/p0001/roles", json={k[1:]: v for k, v in roles.items()}).status_code
+
+    def export():
+        client.post(f"/api/jobs/{job_id}/export", json={})
+        assert not wait(client, job_id)["docs"][0]["edited"]
+        return client.get(f"{base}/files/book.md").text
+
+    assert "عنوان" not in client.get(f"{base}/files/book.md").text
+    assert change(_0="body", _1="footnote") == 204
+    page = client.get(f"{base}/pages/p0001.json").json()
+    assert [x["role"] for x in page["lines"]] == ["body", "footnote", "body"]
+    assert page["detected"] == {"0": "heading", "1": "body"}
+    assert page["order"] == [0, 2, 1]  # footnotes are read after the text
+    assert "عنوان" in client.get(f"{base}/pages/p0001.md").text
+    assert client.get(f"/api/jobs/{job_id}").json()["docs"][0]["edited"]
+    text = export()
+    assert text.index("عنوان") < text.index("ثان") < text.index("أول") and "# عنوان" not in text
+    assert change(_0="body", _1=None) == 204
+    assert "عنوان\n\nأول ثان" in export()  # still apart from the paragraph below it
+
+    assert change(_0=None, _1=None) == 204
+    assert client.get(f"{base}/pages/p0001.json").json()["detected"] == {}
+    assert "عنوان" not in export()
+    assert change(_9="body") == change(_0="table") == change(_0=["body"]) == change() == 400
+    assert client.patch(f"{base}/pages/p0002/roles", json={"0": "body"}).status_code == 404
+    assert Lines.calls == calls
+
+
+def test_corrected_role_outlives_the_whole_book_rules(client, monkeypatch):
+    """A short line repeated at the top of three pages is a running header, unless the user says otherwise."""
+    read = [Recognition(t, t, 0.9) for t in ("باب المياه", "أول", "ثان")]
+    monkeypatch.setattr(Layout, "detect", lambda *_a: [Region("page_header", (0, 30, 400, 80), 0.9)])
+    monkeypatch.setattr(Lines, "detect", lambda *_a: [(120.0, y, 280.0, y + 30) for y in (40.0, 100.0, 150.0)])
+    monkeypatch.setattr(Reader, "recognize", lambda _s, images, **_kw: read[: len(images)])
+    job_id = post(client, [("a.pdf", encoded("PDF", 3))]).json()["id"]
+    assert wait(client, job_id)["status"] == "complete"
+    base = f"/api/jobs/{job_id}/docs/0"
+    assert client.get(f"{base}/pages/p0002.json").json()["lines"][0]["role"] == "header"
+    assert "باب المياه" not in client.get(f"{base}/files/book.txt").text
+    assert client.patch(f"{base}/pages/p0002/roles", json={"0": "body"}).status_code == 204
+    client.post(f"/api/jobs/{job_id}/export", json={})
+    wait(client, job_id)
+    for name in ("book.txt", "book.md", "book.html"):
+        assert client.get(f"{base}/files/{name}").text.count("باب المياه") == 1
+
+
 def test_exports_are_copied_to_the_output_folder(client, tmp_path):
     chosen = tmp_path / "نتائج"
     assert client.put("/api/folders", json={"output_dir": str(chosen)}).json()["output_dir"] == str(chosen)

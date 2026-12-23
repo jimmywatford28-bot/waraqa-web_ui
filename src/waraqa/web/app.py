@@ -202,17 +202,30 @@ def page(request: Request) -> Response:
     path = _store(request).page_record(request.path_params["job"], request.path_params["doc"], page_id)
     if not path.is_file():
         raise HTTPException(404)
-    if kind == "json":
-        return FileResponse(path, media_type="application/json")
     record = json.loads(path.read_text(encoding="utf-8"))
     if "lines" not in record:  # line mode
+        if kind == "json":
+            return JSONResponse(record)
         raise HTTPException(404)
-    item = engine.leave_out(engine.Page.from_dict(record), _store(request).excluded_roles(request.path_params["job"]))
+    job, doc = request.path_params["job"], request.path_params["doc"]
+    roles = _store(request).roles(job, doc).get(page_id, {})
+    item = engine.set_roles(engine.Page.from_dict(record), roles)
+    if kind == "json":
+        detected = {i: record["lines"][i]["role"] for i in roles}
+        return JSONResponse(item.to_dict() | {"detected": detected, "fixed": sorted(engine.fixed_lines(item))})
+    item = engine.leave_out(item, _store(request).excluded_roles(job))
     if kind == "html":
         return HTMLResponse(engine.page_html(item), headers={"content-security-policy": DOCUMENT_CSP})
     if kind == "md":
         return PlainTextResponse(engine.page_markdown(item))
     raise HTTPException(404)
+
+
+async def set_roles(request: Request) -> Response:
+    params = request.path_params
+    roles = await _json(request)
+    await run_in_threadpool(_store(request).set_roles, params["job"], params["doc"], params["page"], roles)
+    return Response(status_code=204)
 
 
 def _file(folder: Path, name: str) -> Response:
@@ -303,6 +316,7 @@ def create_app(
             Route(job + "/results.zip", archive),
             Route(doc + "/pages/assets/{name}", page_asset),
             Route(doc + "/pages/{page}.{kind}", page),
+            Route(doc + "/pages/{page}/roles", set_roles, methods=["PATCH"]),
             Route(doc + "/files/assets/{name}", output_asset),
             Route(doc + "/files/{name}", output),
             Mount("/static", StaticFiles(directory=STATIC)),

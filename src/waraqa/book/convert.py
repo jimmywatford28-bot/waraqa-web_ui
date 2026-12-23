@@ -825,6 +825,7 @@ def build_outputs(
     _verified_snapshots: Mapping[str, tuple[Path, str]] | None = None,
     _extra_protected_inputs: Sequence[Path] = (),
     _prior_manifest: _PriorManifest | None = None,
+    _roles_final: bool = False,
 ) -> Result:
     out_dir = _prepare_output_dir(Path(out))
     _validate_page_and_asset_names(pages)
@@ -868,7 +869,8 @@ def build_outputs(
         else:
             _verify_present_pdf_sources(pages, _verified_snapshots)
 
-        fix_book(pages)
+        if not _roles_final:  # already corrected, by fix_book and then by the user
+            fix_book(pages)
         for p in pages:
             (stage_pages / f"{p.name}.json").write_text(json.dumps(p.to_dict(), ensure_ascii=False), encoding="utf-8")
 

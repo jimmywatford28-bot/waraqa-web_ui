@@ -61,6 +61,10 @@ class ModelOptions:
     layout_model: Path | None = None
 
 
+# Verse halves and table cells also need their partner or grid, which one role cannot give.
+CHOOSABLE = ("body", "heading", "footnote", "marginalia", "header", "pagenum", "matn", "sharh", "caption", "other")
+
+
 @dataclass(frozen=True)
 class Settings:
     mode: str = "book"  # "book": whole pages; "lines": every image is one text line
@@ -467,6 +471,45 @@ class JobStore:
         final = work / "final" / f"{page_id}.json"
         return final if final.is_file() else engine.checkpoint(work, page_id)
 
+    def roles(self, job_id: str, doc: int) -> dict[str, dict[int, Role]]:
+        """Line roles chosen by the user: page id, line number, role."""
+        path = self.doc_dir(job_id, doc) / "work" / "roles.json"
+        with self._lock:
+            saved = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        return {page: {int(i): Role(role) for i, role in lines.items()} for page, lines in saved.items()}
+
+    def set_roles(self, job_id: str, doc: int, page_id: str, raw: object) -> None:
+        """Change the role of lines of a page (null: back to the detected role). Exports follow at the next export."""
+        if not isinstance(raw, dict) or not raw:
+            raise BadRequest("expected line numbers and roles")
+        with self._lock:
+            job = self._get(job_id)
+            folder = self.doc_dir(job_id, doc)
+            if job["settings"]["mode"] != "book":
+                raise BadRequest("text lines have no roles")
+            if page_id not in job["docs"][doc]["done"]:
+                raise KeyError(page_id)
+            page = engine.load_page(self.page_record(job_id, doc, page_id))
+            fixed = engine.fixed_lines(page)
+            saved = self.roles(job_id, doc)
+            chosen = saved.setdefault(page_id, {})
+            for key, role in raw.items():
+                if not (key.isascii() and key.isdigit() and int(key) < len(page.lines)):
+                    raise BadRequest(f"no line {key} on this page")
+                if role is not None and role not in CHOOSABLE:
+                    raise BadRequest(f"the role must be one of {', '.join(CHOOSABLE)}")
+                if int(key) in fixed:
+                    raise BadRequest("this line is part of a picture or table")
+                if role is None or role == page.lines[int(key)].role:
+                    chosen.pop(int(key), None)
+                else:
+                    chosen[int(key)] = Role(role)
+            path = folder / "work" / "roles.json"
+            partial = path.with_suffix(".tmp")
+            partial.write_text(json.dumps({k: v for k, v in saved.items() if v}), encoding="utf-8")
+            os.replace(partial, path)
+            self._update(job, job["docs"][doc], edited=True)
+
     def excluded_roles(self, job_id: str) -> set[Role]:
         with self._lock:
             return Settings(**self._get(job_id)["settings"]).excluded_roles
@@ -608,6 +651,7 @@ class JobStore:
         finally:
             finished = [p["id"] for p in pages if p["id"] in set(doc["done"])]
             if finished:  # also after a pause or an error, so finished pages can be downloaded
+                self._update(job, doc, edited=False)  # a role changed from here on waits for the next export
                 engine.assemble(
                     work,
                     self.doc_dir(job["id"], k) / "out",
@@ -616,6 +660,7 @@ class JobStore:
                     page_breaks=settings.page_breaks,
                     separator=settings.page_separator,
                     exclude=settings.excluded_roles,
+                    roles=self.roles(job["id"], k),
                 )
         self._update(job, doc, status="complete" if len(finished) == len(pages) else "paused")
 

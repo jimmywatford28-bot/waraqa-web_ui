@@ -12,7 +12,7 @@ import json
 import multiprocessing
 import os
 import shutil
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,9 +24,11 @@ from ..book.analyze import Models, analyze_page
 from ..book.book_rules import fix_book
 from ..book.convert import ModelPaths
 from ..book.export import blocks, heading_levels, markdown
+from ..book.geometry import contains_center
 from ..book.page import Page
 from ..book.render import BookRenderer, html_document
 from ..book.roles import Role
+from ..book.rules import order_page
 from ..book.source import iter_pages
 from ..book.toc import table_of_contents
 
@@ -175,6 +177,42 @@ def load_page(path: Path) -> Page:
     return Page.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
+def fixed_lines(page: Page) -> set[int]:
+    """Lines printed inside a picture or table. Exports show those as a whole, so the role of a line has no effect."""
+    boxes = [a.box for a in page.assets if a.label in ("table", "picture") and not a.text]
+    return {i for i, line in enumerate(page.lines) if any(contains_center(box, line.box) for box in boxes)}
+
+
+def set_roles(page: Page, roles: Mapping[int, Role]) -> Page:
+    """Give lines the roles chosen by the user, and put the page in the reading order that follows from them."""
+    if not roles:
+        return page
+    # The text after a heading is a paragraph of its own, and stays one when the heading turns out to be body text.
+    for i, following in zip(page.order, page.order[1:]):
+        if i in roles and page.lines[i].role == Role.HEADING and page.lines[following].role != Role.HEADING:
+            page.lines[following].start = True
+    for i, role in roles.items():
+        page.lines[i].role = role
+        for asset in page.assets:
+            asset.caption_lines = [k for k in asset.caption_lines if k != i]
+    page.pairs = [pair for pair in page.pairs if not roles.keys() & set(pair)]
+    page.entries = [entry for entry in page.entries if not roles.keys() & set(entry)]
+    page.order = order_page(
+        [line.box for line in page.lines],
+        [line.text for line in page.lines],
+        page.width,
+        page.height,
+        [line.role for line in page.lines],
+        page.pairs,
+        page.entries,
+        asset_boxes={
+            Role.TABLE: [a.box for a in page.assets if a.label == "table"],
+            Role.FIGURE_TEXT: [a.box for a in page.assets if a.label == "picture"],
+        },
+    )
+    return page
+
+
 def leave_out(page: Page, roles: Collection[Role]) -> Page:
     """Drop the text of lines with these roles from everything made from ``page``; the lines keep their places."""
     for line in page.lines:
@@ -192,23 +230,25 @@ def assemble(
     page_breaks: bool,
     separator: str,
     exclude: Collection[Role] = (),
+    roles: Mapping[str, Mapping[int, Role]] | None = None,
 ) -> None:
     """Build every export from the saved pages, replacing earlier (partial) exports only on success."""
     pages = [load_page(checkpoint(work, page_id)) for page_id in page_ids]
-    # Whole-book corrections decide what is a header or heading, so they come before leaving anything out. The
-    # corrected pages are kept complete: the page view still shows what was left out.
+    # Whole-book corrections decide what is a header or heading, so they come before the roles chosen by the user and
+    # before leaving anything out. The pages are kept as they are in between: the page view shows what was left out,
+    # and a chosen role can be taken back.
     fix_book(pages)
     final = work / "final"
     final.mkdir(exist_ok=True)
-    for page in pages:
+    for page_id, page in zip(page_ids, pages):
         (final / f"{page.name}.json").write_text(json.dumps(page.to_dict(), ensure_ascii=False), encoding="utf-8")
-        leave_out(page, exclude)
+        leave_out(set_roles(page, (roles or {}).get(page_id, {})), exclude)
     fresh = out.with_name(out.name + ".new")
     shutil.rmtree(fresh, ignore_errors=True)
     if (work / "assets").is_dir():
         shutil.copytree(work / "assets", fresh / "assets")
     fresh.mkdir(parents=True, exist_ok=True)
-    book.build_outputs(pages, fresh, title, page_breaks=page_breaks, page_separator=separator)
+    book.build_outputs(pages, fresh, title, page_breaks=page_breaks, page_separator=separator, _roles_final=True)
     if not any((fresh / "assets").glob("*")):
         shutil.rmtree(fresh / "assets", ignore_errors=True)
     shutil.rmtree(out, ignore_errors=True)
