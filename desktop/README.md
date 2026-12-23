@@ -9,7 +9,7 @@ request that touches the app, and tests them by reading a real scan. Push a `des
 Build on your own computer, for its own system only (Python 3.12 and Node 22):
 
 ```bash
-pip install ".[web]" "pyinstaller>=6.11,<7"
+pip install --prefer-binary ".[web]" "pyinstaller>=6.11,<7"
 python desktop/fetch_models.py          # about 240 MB
 cd desktop
 pyinstaller --noconfirm waraqa-backend.spec --distpath build --workpath build/work

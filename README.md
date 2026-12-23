@@ -92,7 +92,7 @@ The same interface as an app for macOS, Windows and Linux, with the models inclu
 connection. Installers are attached to each run of the **Desktop app** workflow; to build your own, see
 [desktop/README.md](desktop/README.md). They are not code-signed, so on first start:
 
-- macOS: open it once, then allow it in System Settings → Privacy & Security → Open Anyway.
+- macOS 15 or later: open it once, then allow it in System Settings → Privacy & Security → Open Anyway.
 - Windows: More info → Run anyway.
 - Linux: prefer the `.deb`; for the AppImage, run `chmod +x` on it first.
 

@@ -65,7 +65,7 @@ jobs:
       - name: Build the OCR server
         run: |
           exec > >(tee step.log) 2>&1
-          pip install "..[web]" "pyinstaller>=6.11,<7"
+          pip install --prefer-binary "..[web]" "pyinstaller>=6.11,<7"
           pyinstaller --noconfirm waraqa-backend.spec --distpath build --workpath build/work
       - name: Build the installers
         env:

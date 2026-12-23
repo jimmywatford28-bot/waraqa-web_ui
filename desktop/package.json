@@ -53,7 +53,7 @@
         "zip"
       ],
       "category": "public.app-category.productivity",
-      "identity": "-",
+      "identity": "-", "minimumSystemVersion": "15.0",
       "hardenedRuntime": false,
       "gatekeeperAssess": false
     },
