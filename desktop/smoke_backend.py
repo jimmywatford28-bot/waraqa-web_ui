@@ -69,6 +69,23 @@ def main(backend, models):
                     text = response.read().decode()
                 print(f"workers={workers}: {time.time() - started:.1f} s\n{ascii(text[:160])}")
                 assert text.count("الطريقة") >= 4, ascii(text)
+            # A folder with subfolders, as a project.
+            library, results = Path(folder) / "library", Path(folder) / "results"
+            for name in ("one.pdf", "كتب/two.pdf"):
+                (library / name).parent.mkdir(parents=True, exist_ok=True)
+                Image.open(scan).save(library / name)
+            body = json.dumps({"input_dir": str(library), "output_dir": str(results)}).encode()
+            project = call("/api/projects", body)
+            for _ in range(600):
+                project = call(f"/api/projects/{project['id']}")
+                if project["status"] not in ("queued", "running"):
+                    break
+                time.sleep(0.5)
+            assert project["status"] == "complete", ascii(project)
+            for name in ("one/one", "كتب/two/two"):
+                assert (results / f"{name}.txt").read_text(encoding="utf-8").count("الطريقة") >= 2, ascii(name)
+                assert (results / f"{name}-searchable.pdf").is_file(), ascii(name)
+            print("project: the results have the folders of the input")
             # Downloading still has to work, for people who choose an empty models folder.
             empty = Path(folder) / "models"
             empty.mkdir()

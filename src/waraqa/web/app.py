@@ -46,6 +46,7 @@ from .jobs import (
     output_name,
     safe_title,
 )
+from .projects import Projects
 
 STATIC = Path(__file__).parent / "static"
 PAGE_ID = re.compile(r"p\d{4,}")
@@ -131,9 +132,13 @@ def models(request: Request) -> Response:
     )
 
 
-async def set_folders(request: Request) -> Response:
+def _check_local(request: Request) -> None:
     if not request.app.state.folders_editable:
-        raise HTTPException(403, "folders can only be changed when the app listens on this computer only")
+        raise HTTPException(403, "folders can only be chosen when the app listens on this computer only")
+
+
+async def set_folders(request: Request) -> Response:
+    _check_local(request)
     await run_in_threadpool(_store(request).set_folders, await _json(request))
     return JSONResponse(_store(request).folders)
 
@@ -228,6 +233,51 @@ async def set_roles(request: Request) -> Response:
     return Response(status_code=204)
 
 
+async def review_job(request: Request) -> Response:
+    raw = await _json(request)
+    return JSONResponse(await run_in_threadpool(_store(request).set_reviewed, request.path_params["job"], raw))
+
+
+def _projects(request: Request) -> Projects:
+    return request.app.state.projects
+
+
+def list_projects(request: Request) -> Response:
+    return JSONResponse(_projects(request).list())
+
+
+async def scan_folder(request: Request) -> Response:
+    _check_local(request)
+    return JSONResponse(await run_in_threadpool(_projects(request).scan, await _json(request)))
+
+
+async def create_project(request: Request) -> Response:
+    _check_local(request)
+    return JSONResponse(await run_in_threadpool(_projects(request).create, await _json(request)), 201)
+
+
+def get_project(request: Request) -> Response:
+    return JSONResponse(_projects(request).snapshot(request.path_params["project"]))
+
+
+def stop_project(request: Request) -> Response:
+    return JSONResponse(_projects(request).stop(request.path_params["project"]))
+
+
+def resume_project(request: Request) -> Response:
+    return JSONResponse(_projects(request).resume(request.path_params["project"]))
+
+
+async def export_project(request: Request) -> Response:
+    raw = await _json(request)
+    return JSONResponse(await run_in_threadpool(_projects(request).export, request.path_params["project"], raw))
+
+
+def delete_project(request: Request) -> Response:
+    _projects(request).delete(request.path_params["project"])
+    return Response(status_code=204)
+
+
 def _file(folder: Path, name: str) -> Response:
     path = folder / name
     if not SAFE_LEAF.fullmatch(name) or name in (".", "..") or not path.is_file():
@@ -300,16 +350,26 @@ def create_app(
 
     job = "/api/jobs/{job}"
     doc = job + "/docs/{doc:int}"
+    project = "/api/projects/{project}"
     app = Starlette(
         routes=[
             Route("/", index),
             Route("/api/config", config),
             Route("/api/models", models),
             Route("/api/folders", set_folders, methods=["PUT"]),
+            Route("/api/projects", list_projects, methods=["GET"]),
+            Route("/api/projects", create_project, methods=["POST"]),
+            Route("/api/projects/scan", scan_folder, methods=["POST"]),
+            Route(project, get_project, methods=["GET"]),
+            Route(project, delete_project, methods=["DELETE"]),
+            Route(project + "/stop", stop_project, methods=["POST"]),
+            Route(project + "/resume", resume_project, methods=["POST"]),
+            Route(project + "/export", export_project, methods=["POST"]),
             Route("/api/jobs", list_jobs, methods=["GET"]),
             Route("/api/jobs", create_job, methods=["POST"]),
             Route(job, get_job, methods=["GET"]),
             Route(job, delete_job, methods=["DELETE"]),
+            Route(job, review_job, methods=["PATCH"]),
             Route(job + "/stop", stop_job, methods=["POST"]),
             Route(job + "/resume", resume_job, methods=["POST"]),
             Route(job + "/export", export_job, methods=["POST"]),
@@ -326,6 +386,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.store = store
+    app.state.projects = Projects(store)
     app.state.folders_editable = folders_editable
     return app
 

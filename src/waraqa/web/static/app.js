@@ -34,7 +34,7 @@ async function api(path, options) {
 }
 const getJSON = async (path, options) => (await api(path, options)).json();
 const fileSize = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
-const note = (text) => { $("actionNote").textContent = text; };
+const note = (text, good = false) => { $("actionNote").textContent = text; $("actionNote").classList.toggle("good", good); };
 const mode = () => document.querySelector("input[name=mode]:checked").value;
 
 // ---------------------------------------------------------------- settings
@@ -62,6 +62,8 @@ function showExport() {
   const open = tab === "files" && book && (finished || updating);
   $("exportButton").hidden = !book || !finished || tab === "files";
   $("exportPanel").hidden = !open;
+  $("applyAll").hidden = !project;
+  $("excludeHint").textContent = t(project ? "excludeHintBook" : "excludeHint");
   $("exportFields").disabled = updating;
   $("applyExport").disabled = !changed;
   $("exportNote").textContent = t(updating ? "exportBusy" : changed ? "exportChanged" : "exportDone");
@@ -105,6 +107,7 @@ function showModels() {
 function showMode() {
   const lines = mode() === "lines";
   document.querySelectorAll("[data-mode=book]").forEach((n) => { n.hidden = lines; });
+  showSource();
   $("modeHint").textContent = t(lines ? "hintLines" : "hintBook");
   const accepted = (config?.suffixes || []).filter((s) => !lines || s !== ".pdf");
   $("fileInput").accept = accepted.join(",");
@@ -139,6 +142,8 @@ function applyLanguage() {
     if (config.custom_reader) $("version").options[0].textContent = t("readerCustom");
   }
   showMode(); showModels(); showFiles(); refreshHistory();
+  showScan(); treeKey = "";
+  if (project) showProject();
   paneKey = "";
   if (job) showJob();
 }
@@ -159,9 +164,10 @@ function showFiles() {
   $("selectedFiles").replaceChildren(...files.map((f, i) => el("div", {className: "file-row"},
     el("div", {}, el("strong", {textContent: f.name, dir: "auto"}), el("small", {textContent: fileSize(f.size)})),
     el("button", {type: "button", className: "btn icon", textContent: "×", title: t("remove"), "aria-label": `${t("remove")}: ${f.name}`, onclick: () => { files.splice(i, 1); showFiles(); }}))));
-  $("runButton").disabled = !files.length;
+  showSource();
 }
 async function run() {
+  if (batchMode()) return startBatch();
   $("runButton").disabled = true;
   note(t("uploading"));
   const form = new FormData();
@@ -176,24 +182,27 @@ async function run() {
   showFiles();
 }
 async function refreshHistory() {
-  let jobs;
-  try { jobs = await getJSON("api/jobs"); } catch { return; }
-  $("history").replaceChildren(...(jobs.length ? jobs.map((j) => el("div", {className: "history-row" + (j.id === jobId ? " active" : "")},
-    el("button", {type: "button", className: "open", onclick: () => openJob(j.id)},
+  let jobs, projects;
+  try { [jobs, projects] = await Promise.all([getJSON("api/jobs"), getJSON("api/projects")]); } catch { return; }
+  const date = (at) => new Date(at * 1000).toLocaleString(lang, {dateStyle: "short", timeStyle: "short"});
+  const rows = [...projects, ...jobs].sort((a, b) => b.created - a.created);
+  $("history").replaceChildren(...(rows.length ? rows.map((j) => "output_dir" in j ? projectRow(j, date(j.created)) : el("div", {className: "history-row" + (j.id === jobId ? " active" : "")},
+    el("button", {type: "button", className: "open", onclick: () => { closeProject(); openJob(j.id); }},
       el("strong", {textContent: j.names.join(", "), dir: "auto"}),
-      el("small", {textContent: `${t(j.status)} · ${t("count")(j.completed_pages, j.total_pages)} · ${new Date(j.created * 1000).toLocaleString(lang, {dateStyle: "short", timeStyle: "short"})}`})),
+      el("small", {textContent: `${t(j.status)} · ${t("count")(j.completed_pages, j.total_pages)} · ${date(j.created)}`})),
     ...(ACTIVE.includes(j.status) ? [] : [el("button", {type: "button", textContent: "×", title: t("del"), "aria-label": `${t("del")}: ${j.names[0]}`, onclick: () => removeJob(j.id)})]))) : [el("p", {className: "hint", textContent: t("noHistory")})]));
 }
 async function removeJob(id) {
   if (!confirm(t("delConfirm"))) return;
   try { await api(`api/jobs/${id}`, {method: "DELETE"}); } catch (e) { note(e.message); return; }
-  if (id === jobId) { clearTimeout(pollTimer); job = null; jobId = null; $("job").hidden = true; location.hash = ""; }
+  if (id === jobId) closeJob();
   refreshHistory();
 }
+function closeJob() { clearTimeout(pollTimer); job = null; jobId = null; $("job").hidden = true; location.hash = ""; }
 function openJob(id, known) {
   clearTimeout(pollTimer);
   jobId = id; docIndex = 0; pageId = ""; paneKey = ""; job = null;
-  location.hash = id;
+  location.hash = project ? `${project.id}/${id}` : id;
   if (known) { job = known; showJob(); }
   poll(id);
 }
@@ -204,7 +213,7 @@ async function poll(id) {
     const changed = next.status !== job?.status;
     job = next;
     showJob();
-    if (changed) { refreshHistory(); refreshModels(); }
+    if (changed) { refreshHistory(); refreshModels(); if (project) pollProject(); }
     if (ACTIVE.includes(job.status)) pollTimer = setTimeout(() => poll(id), 1000);
   } catch (e) {
     if (id !== jobId) return;
@@ -224,7 +233,7 @@ function showJob() {
   $("jobState").textContent = t(job.status);
   $("jobMessage").textContent = t(job.message);
   $("jobMessage").classList.toggle("error", job.status === "failed");
-  $("stopButton").hidden = !active;
+  $("stopButton").hidden = !active || !!project;  // a project is paused as a whole
   $("stopButton").disabled = job.message === "stopping";
   $("resumeButton").hidden = !["paused", "failed", "completed_with_errors"].includes(job.status);
   showExport();
@@ -377,6 +386,7 @@ async function setRoles(path, lines, role) {
   } catch (e) { note(e.message); return; }
   if (job?.id !== id) return;
   job.docs[doc].edited = true;
+  if (project) pollProject();
   const places = () => [...document.querySelectorAll(".scan, .lines")];
   const at = places().map((n) => [n.scrollTop, n.scrollLeft]);
   paneKey = "";
@@ -433,6 +443,7 @@ document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) dropZone.c
 document.addEventListener("drop", (e) => { e.preventDefault(); dropZone.classList.remove("drag"); addFiles(e.dataTransfer.files); });
 document.addEventListener("paste", (e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } });
 $("runButton").onclick = run;
+projectEvents();
 $("stopButton").onclick = () => jobAction("stop");
 addEventListener("pointerdown", (e) => { if (!$("menu").hidden && !$("menu").contains(e.target)) $("menu").closeMenu(); });
 for (const name of ["wheel", "resize", "blur"]) addEventListener(name, (e) => { if (!$("menu").hidden && !(e.target instanceof Node && $("menu").contains(e.target))) $("menu").closeMenu(); });
@@ -454,6 +465,9 @@ document.querySelectorAll("[data-tab]").forEach((b) => { b.onclick = () => { tab
 
 $("apiDocs").replaceChildren(...[
   ["POST", "/api/jobs", "Multipart form: one or more “files” and a “settings_json” field."],
+  ["POST", "/api/projects", `Read every PDF below a folder: {"input_dir", "output_dir", "settings"}. Each one becomes a job.`],
+  ["GET", "/api/projects/{project}", "State of every PDF. POST …/stop, …/resume or …/export for all of them; DELETE keeps the files."],
+  ["PATCH", "/api/jobs/{job}", `Mark as reviewed: {"reviewed": true}. Corrections are added to the files.`],
   ["GET", "/api/jobs/{job}", "Status, finished pages and output files."],
   ["POST", "/api/jobs/{job}/stop", "Pause after the pages being read now."],
   ["POST", "/api/jobs/{job}/resume", "Continue from the saved pages."],
@@ -481,5 +495,7 @@ $("apiDocs").replaceChildren(...[
   } catch (e) { note(e.message); }
   applyLanguage();
   if (config) refreshModels();
-  if (/^#[0-9a-f]{32}$/.test(location.hash)) openJob(location.hash.slice(1));
+  const [first, second] = location.hash.slice(1).split("/");
+  if (!/^[0-9a-f]{32}$/.test(first)) return;
+  if (second !== undefined) openProject(first, second); else openJob(first);
 })();

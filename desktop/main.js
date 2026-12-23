@@ -81,7 +81,7 @@ ipcMain.handle("choose-folder", async (event, current) => {
 });
 ipcMain.handle("open-folder", async (event, folder) => {
   // Folders only: opening a file could run it.
-  if (trusted(event) && typeof folder === "string" && fs.statSync(folder, {throwIfNoEntry: false})?.isDirectory()) await shell.openPath(folder);
+  if (trusted(event) && typeof folder === "string" && fs.statSync(folder, {throwIfNoEntry: false})?.isDirectory()) await shell.openPath(path.normalize(folder));
 });
 
 async function smokeTest() {
