@@ -187,6 +187,10 @@ def set_roles(page: Page, roles: Mapping[int, Role]) -> Page:
     """Give lines the roles chosen by the user, and put the page in the reading order that follows from them."""
     if not roles:
         return page
+    # The text after a heading is a paragraph of its own, and stays one when the heading turns out to be body text.
+    for i, following in zip(page.order, page.order[1:]):
+        if i in roles and page.lines[i].role == Role.HEADING and page.lines[following].role != Role.HEADING:
+            page.lines[following].start = True
     for i, role in roles.items():
         page.lines[i].role = role
         for asset in page.assets:

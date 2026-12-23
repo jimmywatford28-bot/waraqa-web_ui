@@ -296,6 +296,8 @@ def test_line_roles_can_be_corrected(client, monkeypatch):
     assert client.get(f"/api/jobs/{job_id}").json()["docs"][0]["edited"]
     text = export()
     assert text.index("عنوان") < text.index("ثان") < text.index("أول") and "# عنوان" not in text
+    assert change(_0="body", _1=None) == 204
+    assert "عنوان\n\nأول ثان" in export()  # still apart from the paragraph below it
 
     assert change(_0=None, _1=None) == 204
     assert client.get(f"{base}/pages/p0001.json").json()["detected"] == {}
