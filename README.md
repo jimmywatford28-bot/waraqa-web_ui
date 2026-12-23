@@ -65,6 +65,36 @@ waraqa line.png
 
 Useful flags: `--pages 1-20`, `--title "عنوان الكتاب"`, `--page-breaks`, `--page-separator "--- ص {page} ---"`, `--version v1-int8` (14 MB edge model).
 
+### Web interface
+
+```bash
+pip install "waraqa[web]"      # from a checkout: pip install -e ".[web]"
+waraqa web --open              # http://127.0.0.1:7860
+```
+
+A local page, in English and Arabic, for everything above: drop in PDFs, page images or line images, follow the run
+page by page, compare each scan with its text and line roles (*matn*, *sharh*, footnotes, ...), and download any
+output or a ZIP. Finished pages are saved as they are read, so a run can be paused and resumed, also after closing
+the app.
+
+- Uploads and results are kept in `~/.waraqa/web` (change with `--data`) until you delete the run.
+- **Models folder** (`--model-dir DIR`): where the `.onnx` files are, in `models/` and `book/` or all in one folder.
+  Missing ones are downloaded into it.
+- **Output folder** (`--output-dir DIR`): finished exports are also copied there, in a folder per document.
+- **Leave out of exports**: page headers, headings, footnotes or margin notes. Can be changed after a run, without
+  reading the pages again.
+- There is no login. The app only listens on your own computer unless you change `--host`.
+- The same actions are available over HTTP; see **Parse config → API** in the page.
+
+### Desktop app
+
+The same interface as an app for Windows and Linux, with the models included, so it needs no Python and no
+connection. Installers are attached to each run of the **Desktop app** workflow; to build your own, see
+[desktop/README.md](desktop/README.md). They are not code-signed, so on first start:
+
+- Windows: More info → Run anyway.
+- Linux: prefer the `.deb`; for the AppImage, run `chmod +x` on it first.
+
 ### Python
 
 ```python

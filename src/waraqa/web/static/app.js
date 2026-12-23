@@ -1,0 +1,395 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const ACTIVE = ["queued", "running"];
+const ROLE_COLORS = {body: "#0f766e", matn: "#b45309", sharh: "#0369a1", marginalia: "#7c3aed", heading: "#be123c", header: "#64748b", pagenum: "#64748b", footnote: "#4d7c0f", poetry: "#c026d3", caption: "#0891b2", table: "#1d4ed8", figure_text: "#78716c", code: "#334155", other: "#94a3b8"};
+const OUT_OF_FLOW = ["header", "pagenum", "figure_text", "other"];
+const EXCLUDE = ["exclude_headers", "exclude_headings", "exclude_footnotes", "exclude_marginalia"];
+const desktop = window.waraqaDesktop;  // only in the desktop app: folder dialogs
+const DEFAULTS = {version: "v1", workers: 1, english: true, pageBreaks: false, separator: "", threshold: 0.3, crop: true, split: true};
+
+let lang = localStorage.getItem("waraqa-lang") || (navigator.language.startsWith("ar") ? "ar" : "en");
+if (!I18N[lang]) lang = "en";
+let config = null, modelState = null, files = [], job = null, jobId = null, docIndex = 0, pageId = "", tab = "page", zoom = 1, showBoxes = true;
+let pollTimer = null, paneKey = "", paneRequest = 0;
+const t = (key) => I18N[lang][key] ?? key;
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k in node && k !== "style") node[k] = v; else node.setAttribute(k, v);
+  }
+  node.append(...children);
+  return node;
+}
+async function api(path, options) {
+  let response;
+  try { response = await fetch(path, options); } catch { throw new Error(t("serverDown")); }
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`;
+    try { detail = (await response.json()).detail || detail; } catch { /* not JSON */ }
+    throw new Error(detail);
+  }
+  return response;
+}
+const getJSON = async (path, options) => (await api(path, options)).json();
+const fileSize = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+const note = (text) => { $("actionNote").textContent = text; };
+const mode = () => document.querySelector("input[name=mode]:checked").value;
+
+// ---------------------------------------------------------------- settings
+
+function saveOptions() {
+  localStorage.setItem("waraqa-options", JSON.stringify({version: $("version").value, workers: +$("workers").value, english: $("english").checked, pageBreaks: $("pageBreaks").checked, separator: $("separator").value, threshold: +$("threshold").value, crop: $("crop").checked, split: $("split").checked, ...excluded()}));
+  showValues();
+  showExportButton();
+}
+const excluded = () => Object.fromEntries(EXCLUDE.map((id) => [id, $(id).checked]));
+const exportSettings = () => ({...excluded(), page_breaks: $("pageBreaks").checked, page_separator: $("separator").value});
+function showExportButton() {
+  const finished = job && job.settings.mode === "book" && ["complete", "completed_with_errors"].includes(job.status);
+  $("exportButton").hidden = !finished || !Object.entries(exportSettings()).some(([k, v]) => (job.settings[k] ?? false) !== v);
+}
+function showValues() {
+  $("workersValue").textContent = $("workers").value;
+  $("thresholdValue").textContent = (+$("threshold").value).toFixed(2);
+}
+function setOptions(o) {
+  if (config.versions.includes(o.version)) $("version").value = o.version;
+  for (const id of ["workers", "separator", "threshold"]) $(id).value = o[id];
+  for (const id of ["english", "pageBreaks", "crop", "split", ...EXCLUDE]) $(id).checked = !!o[id];
+  showValues();
+}
+function settings() {
+  const m = mode();
+  const common = {mode: m, version: $("version").value};
+  if (m === "lines") return {...common, crop: $("crop").checked, split: $("split").checked};
+  return {...common, pages: $("pages").value, title: $("bookTitle").value, combine: $("combine").checked, workers: +$("workers").value,
+    english: $("english").checked, ...exportSettings(), layout_threshold: +$("threshold").value};
+}
+async function refreshModels() {
+  try {
+    modelState = await getJSON(`api/models?${new URLSearchParams({mode: mode(), version: $("version").value, english: $("english").checked})}`);
+  } catch { modelState = null; }
+  showModels();
+}
+function showModels() {
+  $("modelPill").hidden = !modelState;
+  if (!modelState) { $("modelStatus").replaceChildren(t("serverDown")); return; }
+  const label = t(modelState.ready ? "ready" : "missing");
+  $("modelPill").firstElementChild.className = "dot" + (modelState.ready ? " ready" : "");
+  $("modelPillText").textContent = label;
+  $("modelStatus").className = "models" + (modelState.ready ? " ready" : "");
+  const missing = modelState.files.filter((f) => !f.ready).map((f) => f.name).join(", ");
+  $("modelStatus").title = modelState.folder;
+  $("modelStatus").replaceChildren(el("strong", {textContent: label}), missing ? `${t("missingLocal")} ${missing}` : "");
+}
+function showMode() {
+  const lines = mode() === "lines";
+  document.querySelectorAll("[data-mode=book]").forEach((n) => { n.hidden = lines; });
+  $("modeHint").textContent = t(lines ? "hintLines" : "hintBook");
+  const accepted = (config?.suffixes || []).filter((s) => !lines || s !== ".pdf");
+  $("fileInput").accept = accepted.join(",");
+  $("dropHint").textContent = accepted.map((s) => s.slice(1).toUpperCase()).join(" · ");
+}
+function showFolders() {
+  for (const key of ["model_dir", "output_dir"]) {
+    $(key).value = config.folders[key]; $(key).placeholder = t("folderDefault"); $(key).disabled = !config.folders_editable;
+  }
+  document.querySelectorAll("[data-browse]").forEach((b) => { b.hidden = !desktop; });
+  $("folderNote").textContent = config.folders_editable ? "" : t("foldersLocked");
+}
+async function saveFolder(key, value) {
+  const note = $("folderNote");
+  try {
+    config.folders = await getJSON("api/folders", {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({[key]: value})});
+    showFolders();
+    note.className = "note"; note.textContent = t("foldersSaved");
+    refreshModels();
+  } catch (e) { note.className = "note error"; note.textContent = e.message; }
+}
+function applyLanguage() {
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+  document.querySelectorAll("[data-i18n]").forEach((n) => { n.textContent = t(n.dataset.i18n); });
+  document.querySelectorAll("[data-i18n-label]").forEach((n) => { n.setAttribute("aria-label", t(n.dataset.i18nLabel)); n.title = t(n.dataset.i18nLabel); });
+  $("langButton").textContent = t("other");
+  $("themeButton").textContent = t(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+  if (config) {
+    showFolders();
+    $("dataDir").replaceChildren(`${t("dataDir")} `, el("bdi", {textContent: config.data_dir}));
+    if (config.custom_reader) $("version").options[0].textContent = t("readerCustom");
+  }
+  showMode(); showModels(); showFiles(); refreshHistory();
+  paneKey = "";
+  if (job) showJob();
+}
+
+// ---------------------------------------------------------------- files and runs
+
+function addFiles(list) {
+  const rejected = [];
+  for (const f of list) {
+    const suffix = "." + f.name.split(".").pop().toLowerCase();
+    if (!config?.suffixes.includes(suffix)) rejected.push(f.name);
+    else if (!files.some((x) => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified)) files.push(f);
+  }
+  note(rejected.length ? `✕ ${rejected.join(", ")}` : "");
+  showFiles();
+}
+function showFiles() {
+  $("selectedFiles").replaceChildren(...files.map((f, i) => el("div", {className: "file-row"},
+    el("div", {}, el("strong", {textContent: f.name, dir: "auto"}), el("small", {textContent: fileSize(f.size)})),
+    el("button", {type: "button", className: "btn icon", textContent: "×", title: t("remove"), "aria-label": `${t("remove")}: ${f.name}`, onclick: () => { files.splice(i, 1); showFiles(); }}))));
+  $("runButton").disabled = !files.length;
+}
+async function run() {
+  $("runButton").disabled = true;
+  note(t("uploading"));
+  const form = new FormData();
+  files.forEach((f) => form.append("files", f, f.name));
+  form.append("settings_json", JSON.stringify(settings()));
+  try {
+    const created = await getJSON("api/jobs", {method: "POST", body: form});
+    files = [];
+    note("");
+    openJob(created.id, created);
+  } catch (e) { note(e.message); }
+  showFiles();
+}
+async function refreshHistory() {
+  let jobs;
+  try { jobs = await getJSON("api/jobs"); } catch { return; }
+  $("history").replaceChildren(...(jobs.length ? jobs.map((j) => el("div", {className: "history-row" + (j.id === jobId ? " active" : "")},
+    el("button", {type: "button", className: "open", onclick: () => openJob(j.id)},
+      el("strong", {textContent: j.names.join(", "), dir: "auto"}),
+      el("small", {textContent: `${t(j.status)} · ${t("count")(j.completed_pages, j.total_pages)} · ${new Date(j.created * 1000).toLocaleString(lang, {dateStyle: "short", timeStyle: "short"})}`})),
+    ...(ACTIVE.includes(j.status) ? [] : [el("button", {type: "button", textContent: "×", title: t("del"), "aria-label": `${t("del")}: ${j.names[0]}`, onclick: () => removeJob(j.id)})]))) : [el("p", {className: "hint", textContent: t("noHistory")})]));
+}
+async function removeJob(id) {
+  if (!confirm(t("delConfirm"))) return;
+  try { await api(`api/jobs/${id}`, {method: "DELETE"}); } catch (e) { note(e.message); return; }
+  if (id === jobId) { clearTimeout(pollTimer); job = null; jobId = null; $("job").hidden = true; location.hash = ""; }
+  refreshHistory();
+}
+function openJob(id, known) {
+  clearTimeout(pollTimer);
+  jobId = id; docIndex = 0; pageId = ""; paneKey = ""; job = null;
+  location.hash = id;
+  if (known) { job = known; showJob(); }
+  poll(id);
+}
+async function poll(id) {
+  try {
+    const next = await getJSON(`api/jobs/${id}`);
+    if (id !== jobId) return;
+    const changed = next.status !== job?.status;
+    job = next;
+    showJob();
+    if (changed) { refreshHistory(); refreshModels(); }
+    if (ACTIVE.includes(job.status)) pollTimer = setTimeout(() => poll(id), 1000);
+  } catch (e) {
+    if (id !== jobId) return;
+    if (job) { $("jobMessage").textContent = e.message; pollTimer = setTimeout(() => poll(id), 3000); }
+    else { jobId = null; location.hash = ""; }
+  }
+}
+async function jobAction(action, body) {
+  const id = jobId;
+  clearTimeout(pollTimer);
+  try { await api(`api/jobs/${id}/${action}`, {method: "POST", ...(body && {headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)})}); } catch (e) { note(e.message); }
+  if (id === jobId) poll(id);
+}
+function showJob() {
+  const active = ACTIVE.includes(job.status);
+  $("job").hidden = false;
+  $("jobState").textContent = t(job.status);
+  $("jobMessage").textContent = t(job.message);
+  $("jobMessage").classList.toggle("error", job.status === "failed");
+  $("stopButton").hidden = !active;
+  $("stopButton").disabled = job.message === "stopping";
+  $("resumeButton").hidden = !["paused", "failed", "completed_with_errors"].includes(job.status);
+  showExportButton();
+  $("zipLink").hidden = active || !job.docs.some((d) => d.files.length);
+  $("zipLink").href = `api/jobs/${job.id}/results.zip`;
+  const waiting = active && !job.total_pages;
+  if (waiting) $("progress").removeAttribute("value"); else $("progress").value = job.total_pages ? job.completed_pages / job.total_pages : 0;
+  $("progressCount").textContent = job.total_pages ? t("count")(job.completed_pages, job.total_pages) : "";
+  const showDocs = job.docs.length > 1 || job.docs.some((d) => d.error);
+  $("docProgress").replaceChildren(...(showDocs ? job.docs.map((d) => el("div", {}, el("b", {textContent: d.name, dir: "auto"}), ` ${t(d.status)}`, ...(d.total_pages ? [` · ${d.completed_pages}/${d.total_pages}`] : []), ...(d.error ? [el("div", {className: "error", style: "border:0;padding:0", textContent: d.error})] : []))) : []));
+
+  const doc = job.docs[docIndex], lines = job.settings.mode === "lines";
+  $("docSelect").hidden = job.docs.length < 2;
+  $("docSelect").replaceChildren(...job.docs.map((d, i) => el("option", {value: i, textContent: d.name})));
+  $("docSelect").value = docIndex;
+  if (!doc.pages.some((p) => p.id === pageId) && pageId !== "all") pageId = doc.pages[0]?.id || "";
+  const manySources = new Set(doc.pages.map((p) => p.source)).size > 1;
+  const pageName = (p) => p.number === null ? p.source : (manySources ? `${p.source} · ` : "") + t("pageLabel")(p.number);
+  $("pageSelect").replaceChildren(el("option", {value: "all", textContent: t("whole")}), ...doc.pages.map((p) => el("option", {value: p.id, textContent: pageName(p)})));
+  $("pageSelect").value = pageId;
+  const at = doc.pages.findIndex((p) => p.id === pageId);
+  $("prevPage").disabled = at <= 0;
+  $("nextPage").disabled = at < 0 || at >= doc.pages.length - 1;
+  for (const id of ["prevPage", "pageSelect", "nextPage"]) $(id).hidden = lines || !doc.pages.length;
+  document.querySelectorAll("[data-tab]").forEach((b) => {
+    b.setAttribute("aria-selected", b.dataset.tab === tab);
+    b.hidden = lines && ["preview", "markdown"].includes(b.dataset.tab);
+  });
+  // Only redraw when the shown content can have changed, so scrolling and selection survive the polling.
+  const key = [job.id, docIndex, tab, pageId, doc.files.map((f) => f.size), lines ? doc.completed_pages : "", doc.pages.length > 0, active, doc.folder, JSON.stringify(EXCLUDE.map((k) => job.settings[k]))].join("|");
+  if (key !== paneKey) { paneKey = key; showPane(doc, lines); }
+}
+
+// ---------------------------------------------------------------- results
+
+const empty = (text) => el("div", {className: "empty", textContent: text});
+async function showPane(doc, lines) {
+  const request = ++paneRequest, base = `api/jobs/${job.id}/docs/${docIndex}`;
+  let content;
+  try {
+    if (tab === "files") content = outputList(doc, base);
+    else if (!doc.pages.length) content = empty(t("waiting"));
+    else if (lines) content = await lineResults(doc, base);
+    else if (tab === "page") content = pageId === "all" ? empty(t("choosePage")) : pageView(await getJSON(`${base}/pages/${pageId}.json`), `${base}/pages/${pageId}.jpg`);
+    else {
+      const whole = pageId === "all", ready = !whole || doc.files.some((f) => f.name === "book.md");
+      const version = `?${EXCLUDE.map((k) => +!!job.settings[k]).join("")}`;  // reload when the exports change
+      const source = whole ? `${base}/files/book` : `${base}/pages/${pageId}`;
+      if (!ready) content = empty(t("choosePage"));
+      else if (tab === "preview") content = el("iframe", {src: `${source}.html${version}`, title: t("tabPreview"), sandbox: ""});
+      else {
+        const text = await (await api(`${source}.md`)).text();
+        content = el("div", {}, el("div", {className: "toolbar"}, copyButton(() => text)), el("pre", {className: "source", textContent: text, dir: "rtl"}));
+      }
+    }
+  } catch (e) { content = empty(e.message); paneKey = ""; }
+  if (request === paneRequest) $("pane").replaceChildren(content);
+}
+function copyButton(text) {
+  const button = el("button", {type: "button", className: "btn", textContent: t("copy")});
+  button.onclick = async () => {
+    let ok = true;
+    try { await navigator.clipboard.writeText(text()); } catch {
+      const area = el("textarea", {value: text()});
+      document.body.append(area); area.select();
+      ok = document.execCommand("copy");
+      area.remove();
+    }
+    button.textContent = t(ok ? "copied" : "copyFailed");
+    setTimeout(() => { button.textContent = t("copy"); }, 1600);
+  };
+  return button;
+}
+function outputList(doc, base) {
+  if (!doc.files.length) return empty(t("noFiles"));
+  const saved = doc.folder && el("div", {className: "saved"}, el("span", {}, `${t("savedIn")} `, el("bdi", {textContent: doc.folder})),
+    ...(desktop ? [el("button", {type: "button", className: "btn", textContent: t("openFolder"), onclick: () => desktop.openFolder(doc.folder)})] : []));
+  return el("div", {className: "outputs"}, ...(saved ? [saved] : []), ...doc.files.map((f) => el("a", {href: `${base}/files/${f.name}?download`, download: ""}, el("strong", {textContent: t("files")[f.name] || f.name}), el("small", {textContent: fileSize(f.size), dir: "ltr"}))));
+}
+async function lineResults(doc, base) {
+  const rows = await Promise.all(doc.pages.map(async (p) => ({id: p.id, ...await getJSON(`${base}/pages/${p.id}.json`)})));
+  return el("div", {}, el("div", {className: "toolbar"}, copyButton(() => rows.map((r) => r.text).join("\n"))),
+    ...rows.map((r) => el("div", {className: "line-result"},
+      el("div", {}, el("img", {src: `${base}/pages/${r.id}.jpg`, alt: r.file, loading: "lazy"}), el("div", {className: "note", textContent: r.file, dir: "auto"})),
+      el("div", {}, el("p", {textContent: r.text || "—"}), el("div", {className: "note", textContent: `${t("confidence")}: ${Math.round(r.confidence * 100)}%`})))));
+}
+function pageView(page, picture) {
+  const svgNode = (name, attrs) => { const n = document.createElementNS("http://www.w3.org/2000/svg", name); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
+  const rectOf = ([x0, y0, x1, y1]) => ({x: x0, y: y0, width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0)});
+  const svg = svgNode("svg", {viewBox: `0 0 ${page.width} ${page.height}`, preserveAspectRatio: "none"});
+  const leftOut = [...OUT_OF_FLOW, ...EXCLUDE.filter((k) => job.settings[k]).map((k) => ({exclude_headers: "header", exclude_headings: "heading", exclude_footnotes: "footnote", exclude_marginalia: "marginalia"})[k])];
+  const inOrder = [...new Set([...page.order, ...page.lines.keys()])];
+  const boxes = new Map(), rows = new Map(), used = new Set();
+  const select = (i, from) => {
+    for (const map of [boxes, rows]) for (const [k, n] of map) n.classList.toggle("on", k === i);
+    (from === "scan" ? rows : boxes).get(i)?.scrollIntoView({block: "nearest", inline: "nearest"});
+  };
+  for (const a of page.assets) svg.append(svgNode("rect", {...rectOf(a.box), class: "asset", style: `--role:${ROLE_COLORS.table}`}));
+  for (const i of inOrder) {
+    const line = page.lines[i], color = `--role:${ROLE_COLORS[line.role] || ROLE_COLORS.other}`;
+    used.add(line.role);
+    const rect = svgNode("rect", {...rectOf(line.box), style: color});
+    rect.append(svgNode("title", {}));
+    rect.firstChild.textContent = t("roles")[line.role];
+    rect.onclick = () => select(i, "scan");
+    svg.append(rect); boxes.set(i, rect);
+    rows.set(i, el("button", {type: "button", className: "line" + (leftOut.includes(line.role) ? " muted" : ""), style: color, onclick: () => select(i, "list")},
+      el("span", {className: "role", textContent: t("roles")[line.role]}), el("span", {className: "text", textContent: line.text || "—"})));
+  }
+  const sheet = el("div", {className: "sheet" + (showBoxes ? "" : " plain")}, el("img", {src: picture, alt: t("page")}), svg);
+  const setZoom = (z) => { zoom = Math.min(4, Math.max(0.5, z)); sheet.style.width = `${zoom * 100}%`; percent.textContent = `${Math.round(zoom * 100)}%`; };
+  const percent = el("span", {className: "note"});
+  const toggle = el("input", {type: "checkbox", checked: showBoxes, onchange: (e) => { showBoxes = e.target.checked; sheet.classList.toggle("plain", !showBoxes); }});
+  const button = (label, action) => el("button", {type: "button", className: "btn", textContent: label, onclick: action});
+  setZoom(zoom);
+  const text = () => inOrder.filter((i) => !leftOut.includes(page.lines[i].role)).map((i) => page.lines[i].text).join("\n");
+  return el("div", {}, el("div", {className: "viewer"},
+    el("div", {}, el("div", {className: "toolbar"}, button("−", () => setZoom(zoom - 0.25)), percent, button("+", () => setZoom(zoom + 0.25)), button(t("fit"), () => setZoom(1)), el("span", {className: "spacer"}), el("label", {className: "note"}, toggle, ` ${t("boxes")}`)), el("div", {className: "scan"}, sheet)),
+    el("div", {}, el("div", {className: "toolbar"}, copyButton(text)), el("div", {className: "lines"}, ...(rows.size ? rows.values() : [empty(t("noLines"))])))),
+    el("div", {className: "legend"}, ...[...used].map((r) => el("span", {}, el("i", {style: `--role:${ROLE_COLORS[r]}`}), t("roles")[r]))));
+}
+
+// ---------------------------------------------------------------- events
+
+function setTheme(theme) { document.documentElement.dataset.theme = theme; localStorage.setItem("waraqa-theme", theme); }
+$("themeButton").onclick = () => { setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"); $("themeButton").textContent = t(document.documentElement.dataset.theme === "dark" ? "light" : "dark"); };
+$("langButton").onclick = () => { lang = lang === "ar" ? "en" : "ar"; localStorage.setItem("waraqa-lang", lang); applyLanguage(); };
+$("configButton").onclick = () => $("drawer").showModal();
+$("drawerClose").onclick = () => $("drawer").close();
+$("drawer").onclick = (e) => { if (e.target === $("drawer")) $("drawer").close(); };
+const showDrawer = (name) => {
+  document.querySelectorAll("[data-drawer]").forEach((b) => b.setAttribute("aria-selected", b.dataset.drawer === name));
+  document.querySelectorAll("[data-pane]").forEach((p) => { p.hidden = p.dataset.pane !== name; });
+};
+document.querySelectorAll("[data-drawer]").forEach((b) => { b.onclick = () => showDrawer(b.dataset.drawer); });
+$("resetConfig").onclick = () => { setOptions({...DEFAULTS, version: $("version").value, workers: $("workers").value, separator: config.page_separator}); saveOptions(); refreshModels(); };
+for (const id of ["workers", "threshold", "separator", "pageBreaks", "crop", "split", ...EXCLUDE]) $(id).addEventListener("input", saveOptions);
+for (const id of ["version", "english"]) $(id).addEventListener("change", () => { saveOptions(); refreshModels(); });
+document.querySelectorAll("input[name=mode]").forEach((r) => { r.onchange = () => { showMode(); refreshModels(); }; });
+for (const key of ["model_dir", "output_dir"]) $(key).onchange = () => saveFolder(key, $(key).value);
+document.querySelectorAll("[data-browse]").forEach((b) => { b.onclick = async () => { const path = await desktop.chooseFolder($(b.dataset.browse).value); if (path) saveFolder(b.dataset.browse, path); }; });
+$("dropZone").onclick = () => $("fileInput").click();
+$("fileInput").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
+const dropZone = $("dropZone");
+document.addEventListener("dragover", (e) => { e.preventDefault(); dropZone.classList.add("drag"); });
+document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) dropZone.classList.remove("drag"); });
+document.addEventListener("drop", (e) => { e.preventDefault(); dropZone.classList.remove("drag"); addFiles(e.dataTransfer.files); });
+document.addEventListener("paste", (e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } });
+$("runButton").onclick = run;
+$("stopButton").onclick = () => jobAction("stop");
+$("exportButton").onclick = () => jobAction("export", exportSettings());
+$("resumeButton").onclick = () => jobAction("resume");
+$("docSelect").onchange = (e) => { docIndex = +e.target.value; pageId = ""; showJob(); };
+$("pageSelect").onchange = (e) => { pageId = e.target.value; showJob(); };
+const step = (by) => { const pages = job.docs[docIndex].pages; pageId = pages[pages.findIndex((p) => p.id === pageId) + by].id; showJob(); };
+$("prevPage").onclick = () => step(-1);
+$("nextPage").onclick = () => step(1);
+document.querySelectorAll("[data-tab]").forEach((b) => { b.onclick = () => { tab = b.dataset.tab; showJob(); }; });
+
+$("apiDocs").replaceChildren(...[
+  ["POST", "/api/jobs", "Multipart form: one or more “files” and a “settings_json” field."],
+  ["GET", "/api/jobs/{job}", "Status, finished pages and output files."],
+  ["POST", "/api/jobs/{job}/stop", "Pause after the pages being read now."],
+  ["POST", "/api/jobs/{job}/resume", "Continue from the saved pages."],
+  ["POST", "/api/jobs/{job}/export", "Make the exports again with other exclude_…, page_breaks or page_separator values."],
+  ["GET", "/api/jobs/{job}/docs/{n}/pages/{page}.json", "One page: lines, boxes, roles and order. Also .jpg, .html and .md."],
+  ["GET", "/api/jobs/{job}/docs/{n}/files/{name}", "One output, for example book.epub."],
+  ["GET", "/api/jobs/{job}/results.zip", "All outputs."],
+  ["DELETE", "/api/jobs/{job}", "Delete a run and its files."],
+].map(([method, path, text]) => el("div", {className: "api"}, el("b", {textContent: `${method} `}), el("code", {textContent: path}), el("p", {textContent: text}))));
+
+(async () => {
+  setTheme(localStorage.getItem("waraqa-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+  showDrawer("options");
+  try {
+    config = await getJSON("api/config");
+    $("version").replaceChildren(...config.versions.map((v) => el("option", {value: v, textContent: v === "v1-int8" ? "v1-int8 · 14 MB" : v === "v1" ? "v1 · 24 MB" : v})));
+    if (config.custom_reader) { $("version").replaceChildren(el("option", {value: config.versions[0]})); }
+    $("workers").max = config.max_workers;
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem("waraqa-options")) || {}; } catch { /* unreadable */ }
+    setOptions({...DEFAULTS, version: config.versions[0], separator: config.page_separator, ...saved});
+  } catch (e) { note(e.message); }
+  applyLanguage();
+  if (config) refreshModels();
+  if (/^#[0-9a-f]{32}$/.test(location.hash)) openJob(location.hash.slice(1));
+})();

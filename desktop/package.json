@@ -1,0 +1,79 @@
+{
+  "name": "waraqa-desktop",
+  "productName": "Waraqa",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Offline Arabic OCR for printed books",
+  "license": "Apache-2.0",
+  "author": "Waraqa Contributors <noreply@github.com>",
+  "homepage": "https://github.com/jimmywatford28-bot/waraqa-web_ui",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "io.github.jimmywatford28_bot.waraqa",
+    "artifactName": "Waraqa-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "resources"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "loading.html",
+      "resources/icon.png"
+    ],
+    "extraResources": [
+      {
+        "from": "build/waraqa-backend",
+        "to": "backend"
+      },
+      {
+        "from": "build/models",
+        "to": "models"
+      },
+      {
+        "from": "../LICENSE",
+        "to": "LICENSE"
+      },
+      {
+        "from": "../NOTICE",
+        "to": "NOTICE"
+      }
+    ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.productivity",
+      "identity": "-", "minimumSystemVersion": "15.0",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "zip"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Office",
+      "executableName": "waraqa"
+    }
+  }
+}

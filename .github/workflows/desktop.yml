@@ -1,0 +1,118 @@
+name: Desktop app
+
+# Installers for Windows and Linux, as artifacts of each run. Pushing a desktop-v* tag also publishes them.
+on:
+  push:
+    tags: ["desktop-v*"]
+  pull_request:
+    paths: ["desktop/**", "src/waraqa/**", "pyproject.toml", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ".[web]"
+      - run: python desktop/fetch_models.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: models
+          path: desktop/build/models
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: models
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: windows-x64, os: windows-2022, app: dist/win-unpacked/Waraqa.exe, resources: dist/win-unpacked/resources}
+          - {name: linux-x64, os: ubuntu-22.04, app: dist/linux-unpacked/waraqa, resources: dist/linux-unpacked/resources}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: models
+          path: desktop/build/models
+      - name: Build the OCR server
+        run: |
+          exec > >(tee step.log) 2>&1
+          pip install --prefer-binary "..[web]" "pyinstaller>=6.11,<7"
+          pyinstaller --noconfirm waraqa-backend.spec --distpath build --workpath build/work
+      - name: Build the installers
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          exec > >(tee step.log) 2>&1
+          npm ci
+          version=$(python -c "import waraqa; print(waraqa.__version__)")
+          npm run dist -- -c.extraMetadata.version="$version"
+      - name: Read a real scan with the packaged server
+        env:
+          PYTHONIOENCODING: utf-8
+        timeout-minutes: 15
+        run: |
+          exec > >(tee step.log) 2>&1
+          python -u smoke_backend.py "${{ matrix.resources }}/backend/waraqa-backend${{ runner.os == 'Windows' && '.exe' || '' }}" "${{ matrix.resources }}/models"
+      - name: Open the packaged app
+        timeout-minutes: 5
+        run: |
+          run=()
+          if [ "$RUNNER_OS" = Linux ]; then run=(xvfb-run -a); fi
+          "${run[@]}" "${{ matrix.app }}" --smoke-test 2>&1 | tee step.log
+          grep "smoke test passed" step.log
+      - name: Show the end of the failed step on the run page
+        if: failure()
+        run: python -c "import pathlib; t = pathlib.Path('step.log').read_bytes().decode('utf-8', 'replace')[-3500:]; print(('::error::' + t.replace('%', '%25').replace('\r', '').replace('\n', '%0A')).encode('ascii', 'replace').decode())"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Waraqa-${{ matrix.name }}
+          path: |
+            desktop/dist/*.exe
+            desktop/dist/*.zip
+            desktop/dist/*.AppImage
+            desktop/dist/*.deb
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Waraqa-*
+          merge-multiple: true
+          path: installers
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" installers/* --repo "$GITHUB_REPOSITORY" --title "Waraqa desktop ${GITHUB_REF_NAME#desktop-v}" --latest=false --notes "Installers for Windows and Linux, with the OCR models included. They are not code-signed; see the README."
