@@ -16,6 +16,11 @@
     "electron": "45.8.2",
     "electron-builder": "26.18.0"
   },
+  "overrides": {
+    "@electron/osx-sign": {
+      "isbinaryfile": "5.0.7"
+    }
+  },
   "build": {
     "appId": "io.github.jimmywatford28_bot.waraqa",
     "artifactName": "Waraqa-${version}-${os}-${arch}.${ext}",
