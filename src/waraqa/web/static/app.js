@@ -5,7 +5,7 @@ const ROLE_COLORS = {body: "#0f766e", matn: "#b45309", sharh: "#0369a1", margina
 const OUT_OF_FLOW = ["header", "pagenum", "figure_text", "other"];
 const EXCLUDE = ["exclude_headers", "exclude_headings", "exclude_footnotes", "exclude_marginalia"];
 const desktop = window.waraqaDesktop;  // only in the desktop app: folder dialogs
-const DEFAULTS = {version: "v1", workers: 1, english: true, pageBreaks: false, separator: "", threshold: 0.3, crop: true, split: true};
+const DEFAULTS = {version: "v1", workers: 1, english: true, threshold: 0.3, crop: true, split: true};
 
 let lang = localStorage.getItem("waraqa-lang") || (navigator.language.startsWith("ar") ? "ar" : "en");
 if (!I18N[lang]) lang = "en";
@@ -39,15 +39,31 @@ const mode = () => document.querySelector("input[name=mode]:checked").value;
 // ---------------------------------------------------------------- settings
 
 function saveOptions() {
-  localStorage.setItem("waraqa-options", JSON.stringify({version: $("version").value, workers: +$("workers").value, english: $("english").checked, pageBreaks: $("pageBreaks").checked, separator: $("separator").value, threshold: +$("threshold").value, crop: $("crop").checked, split: $("split").checked, ...excluded()}));
+  localStorage.setItem("waraqa-options", JSON.stringify({version: $("version").value, workers: +$("workers").value, english: $("english").checked, threshold: +$("threshold").value, crop: $("crop").checked, split: $("split").checked}));
   showValues();
-  showExportButton();
 }
-const excluded = () => Object.fromEntries(EXCLUDE.map((id) => [id, $(id).checked]));
-const exportSettings = () => ({...excluded(), page_breaks: $("pageBreaks").checked, page_separator: $("separator").value});
-function showExportButton() {
-  const finished = job && job.settings.mode === "book" && ["complete", "completed_with_errors"].includes(job.status);
-  $("exportButton").hidden = !finished || !Object.entries(exportSettings()).some(([k, v]) => (job.settings[k] ?? false) !== v);
+// Export choices belong to the finished run on screen; the last ones used are kept for new runs.
+let exportDefaults = {}, exportShown = "";
+const exportChoices = () => ({...Object.fromEntries(EXCLUDE.map((id) => [id, $(id).checked])), page_breaks: $("pageBreaks").checked, page_separator: $("separator").value});
+const jobExport = () => Object.fromEntries(Object.keys(exportChoices()).map((k) => [k, job.settings[k] ?? (k === "page_separator" ? "" : false)]));
+function showExport() {
+  const book = job.settings.mode === "book", finished = ["complete", "completed_with_errors"].includes(job.status);
+  const updating = book && !finished && ACTIVE.includes(job.status) && job.docs.some((d) => d.files.length) && job.completed_pages === job.total_pages;
+  const applied = jobExport(), shown = job.id + JSON.stringify(applied);
+  if (shown !== exportShown) {  // not on every poll: that would undo ticks that are not applied yet
+    exportShown = shown;
+    for (const id of EXCLUDE) $(id).checked = applied[id];
+    $("pageBreaks").checked = applied.page_breaks; $("separator").value = applied.page_separator;
+  }
+  const changed = finished && JSON.stringify(exportChoices()) !== JSON.stringify(applied);
+  const open = tab === "files" && book && (finished || updating);
+  $("exportButton").hidden = !book || !finished || tab === "files";
+  $("exportPanel").hidden = !open;
+  $("exportFields").disabled = updating;
+  $("applyExport").disabled = !changed;
+  $("exportNote").textContent = t(updating ? "exportBusy" : changed ? "exportChanged" : "exportDone");
+  $("bookZip").href = `api/jobs/${job.id}/results.zip`;
+  $("bookZip").inert = $("pane").inert = open && (changed || updating);  // no downloads of files that do not match the ticks
 }
 function showValues() {
   $("workersValue").textContent = $("workers").value;
@@ -55,8 +71,8 @@ function showValues() {
 }
 function setOptions(o) {
   if (config.versions.includes(o.version)) $("version").value = o.version;
-  for (const id of ["workers", "separator", "threshold"]) $(id).value = o[id];
-  for (const id of ["english", "pageBreaks", "crop", "split", ...EXCLUDE]) $(id).checked = !!o[id];
+  for (const id of ["workers", "threshold"]) $(id).value = o[id];
+  for (const id of ["english", "crop", "split"]) $(id).checked = !!o[id];
   showValues();
 }
 function settings() {
@@ -64,7 +80,7 @@ function settings() {
   const common = {mode: m, version: $("version").value};
   if (m === "lines") return {...common, crop: $("crop").checked, split: $("split").checked};
   return {...common, pages: $("pages").value, title: $("bookTitle").value, combine: $("combine").checked, workers: +$("workers").value,
-    english: $("english").checked, ...exportSettings(), layout_threshold: +$("threshold").value};
+    english: $("english").checked, ...exportDefaults, layout_threshold: +$("threshold").value};
 }
 async function refreshModels() {
   try {
@@ -208,8 +224,8 @@ function showJob() {
   $("stopButton").hidden = !active;
   $("stopButton").disabled = job.message === "stopping";
   $("resumeButton").hidden = !["paused", "failed", "completed_with_errors"].includes(job.status);
-  showExportButton();
-  $("zipLink").hidden = active || !job.docs.some((d) => d.files.length);
+  showExport();
+  $("zipLink").hidden = active || (job.settings.mode === "book" && ["complete", "completed_with_errors"].includes(job.status)) || !job.docs.some((d) => d.files.length);
   $("zipLink").href = `api/jobs/${job.id}/results.zip`;
   const waiting = active && !job.total_pages;
   if (waiting) $("progress").removeAttribute("value"); else $("progress").value = job.total_pages ? job.completed_pages / job.total_pages : 0;
@@ -341,8 +357,9 @@ const showDrawer = (name) => {
   document.querySelectorAll("[data-pane]").forEach((p) => { p.hidden = p.dataset.pane !== name; });
 };
 document.querySelectorAll("[data-drawer]").forEach((b) => { b.onclick = () => showDrawer(b.dataset.drawer); });
-$("resetConfig").onclick = () => { setOptions({...DEFAULTS, version: $("version").value, workers: $("workers").value, separator: config.page_separator}); saveOptions(); refreshModels(); };
-for (const id of ["workers", "threshold", "separator", "pageBreaks", "crop", "split", ...EXCLUDE]) $(id).addEventListener("input", saveOptions);
+$("resetConfig").onclick = () => { setOptions({...DEFAULTS, version: $("version").value, workers: $("workers").value}); saveOptions(); refreshModels(); };
+for (const id of ["workers", "threshold", "crop", "split"]) $(id).addEventListener("input", saveOptions);
+for (const id of ["separator", "pageBreaks", ...EXCLUDE]) $(id).addEventListener("input", showExport);
 for (const id of ["version", "english"]) $(id).addEventListener("change", () => { saveOptions(); refreshModels(); });
 document.querySelectorAll("input[name=mode]").forEach((r) => { r.onchange = () => { showMode(); refreshModels(); }; });
 for (const key of ["model_dir", "output_dir"]) $(key).onchange = () => saveFolder(key, $(key).value);
@@ -356,7 +373,14 @@ document.addEventListener("drop", (e) => { e.preventDefault(); dropZone.classLis
 document.addEventListener("paste", (e) => { if (e.clipboardData.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } });
 $("runButton").onclick = run;
 $("stopButton").onclick = () => jobAction("stop");
-$("exportButton").onclick = () => jobAction("export", exportSettings());
+$("exportButton").onclick = () => { tab = "files"; showJob(); };
+$("exportPanel").onsubmit = (e) => {
+  e.preventDefault();
+  if ($("applyExport").disabled) return;
+  exportDefaults = exportChoices();
+  localStorage.setItem("waraqa-exports", JSON.stringify(exportDefaults));
+  jobAction("export", exportDefaults);
+};
 $("resumeButton").onclick = () => jobAction("resume");
 $("docSelect").onchange = (e) => { docIndex = +e.target.value; pageId = ""; showJob(); };
 $("pageSelect").onchange = (e) => { pageId = e.target.value; showJob(); };
@@ -387,7 +411,9 @@ $("apiDocs").replaceChildren(...[
     $("workers").max = config.max_workers;
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("waraqa-options")) || {}; } catch { /* unreadable */ }
-    setOptions({...DEFAULTS, version: config.versions[0], separator: config.page_separator, ...saved});
+    setOptions({...DEFAULTS, version: config.versions[0], ...saved});
+    exportDefaults = {page_breaks: false, page_separator: config.page_separator, ...Object.fromEntries(EXCLUDE.map((k) => [k, !!saved[k]]))};
+    try { Object.assign(exportDefaults, JSON.parse(localStorage.getItem("waraqa-exports"))); } catch { /* unreadable */ }
   } catch (e) { note(e.message); }
   applyLanguage();
   if (config) refreshModels();

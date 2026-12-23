@@ -81,8 +81,8 @@ the app.
 - **Models folder** (`--model-dir DIR`): where the `.onnx` files are, in `models/` and `book/` or all in one folder.
   Missing ones are downloaded into it.
 - **Output folder** (`--output-dir DIR`): finished exports are also copied there, in a folder per document.
-- **Leave out of exports**: page headers, headings, footnotes or margin notes. Can be changed after a run, without
-  reading the pages again.
+- **Export** tab: once a run is finished, choose what to leave out (page headers, headings, footnotes or margin notes)
+  and update the files, as often as you like, without reading the pages again.
 - There is no login. The app only listens on your own computer unless you change `--host`.
 - The same actions are available over HTTP; see **Parse config → API** in the page.
 
