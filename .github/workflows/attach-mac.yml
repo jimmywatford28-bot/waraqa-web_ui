@@ -1,0 +1,22 @@
+name: Attach the Apple silicon Mac build
+on:
+  push:
+    branches: [arena/0ce70840-waraqa-web-ui]
+    paths: [.github/workflows/attach-mac.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # Built in a run of PR #7, with the same app code as the desktop-v0.1.5 tag.
+      - run: |
+          gh run download 51550040415 -n Waraqa-mac-arm64 -D mac
+          cd mac
+          ls -l
+          for f in Waraqa-0.1.5-mac-arm64.dmg Waraqa-0.1.5-mac-arm64.zip; do test -s "$f"; done
+          gh release upload desktop-v0.1.5 Waraqa-0.1.5-mac-arm64.dmg Waraqa-0.1.5-mac-arm64.zip
