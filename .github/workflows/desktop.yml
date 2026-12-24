@@ -93,7 +93,7 @@ jobs:
           npm ci
           version=$(python -c "import waraqa; print(waraqa.__version__)")
           npm run dist -- ${{ matrix.options }} -c.extraMetadata.version="$version"
-      - name: Check the Mac app: what it is built for, and its signature
+      - name: Check the chips and the signature of the Mac app
         if: runner.os == 'macOS'
         run: |
           exec > >(tee step.log) 2>&1
