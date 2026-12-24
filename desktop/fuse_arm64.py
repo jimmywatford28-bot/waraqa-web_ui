@@ -49,8 +49,8 @@ def fuse(folder, site):
     return count
 
 
-def check(folder):
-    """Every program and library under `folder` must run on both kinds of Mac."""
+def check(folder, needed):
+    """Every program and library under `folder` must have the `needed` halves."""
     count, single = 0, []
     for path in Path(folder).rglob("*"):
         if path.is_symlink() or not path.is_file():
@@ -60,17 +60,17 @@ def check(folder):
         if magic in (THIN, FAT):
             count += 1
             archs = subprocess.run(["lipo", "-archs", path], check=True, capture_output=True, text=True).stdout.split()
-            if not {"x86_64", "arm64"} <= set(archs):
+            if not needed <= set(archs):
                 single.append(path.name)
     # OpenCV's Intel half alone reads AVIF pictures.
     wrong = [name for name in single if not name.startswith(("libavif.", "libaom.", "libvmaf."))]
     assert count and not wrong, wrong
-    print(f"{count - len(single)} files run on both kinds of Mac; Intel only: {single}")
+    print(f"{count - len(single)} files have {sorted(needed)}; Intel only: {single}")
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--check":
-        check(sys.argv[2])
+        check(sys.argv[2], set(sys.argv[3:]))
     else:
         download(sys.argv[1])
         print(f"{fuse(sys.argv[1], sysconfig.get_path('platlib'))} libraries now have both halves")

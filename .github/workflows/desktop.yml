@@ -38,8 +38,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # For Intel and Apple silicon. Built on an Intel Mac, as GitHub rarely has a free arm64 one.
-          - {name: mac-universal, os: macos-15-intel, app: dist/mac-universal/Waraqa.app/Contents/MacOS/Waraqa, resources: dist/mac-universal/Waraqa.app/Contents/Resources, options: --universal}
+          # Both are built on an Intel Mac, as GitHub rarely has a free arm64 one. It cannot run the arm64 half.
+          - {name: mac-universal, os: macos-15-intel, bundle: dist/mac-universal/Waraqa.app, app: dist/mac-universal/Waraqa.app/Contents/MacOS/Waraqa, resources: dist/mac-universal/Waraqa.app/Contents/Resources, options: --universal, arch: universal2, halves: x86_64 arm64}
+          - {name: mac-arm64, os: macos-15-intel, bundle: dist/mac-arm64/Waraqa.app, options: --arm64, arch: arm64, halves: arm64}
           - {name: windows-x64, os: windows-2022, app: dist/win-unpacked/Waraqa.exe, resources: dist/win-unpacked/resources}
           - {name: linux-x64, os: ubuntu-22.04, app: dist/linux-unpacked/waraqa, resources: dist/linux-unpacked/resources}
     name: ${{ matrix.name }}
@@ -62,10 +63,10 @@ jobs:
         with:
           name: models
           path: desktop/build/models
-      - name: Build the OCR server for both kinds of Mac
+      - name: Build the OCR server for the Mac
         if: runner.os == 'macOS'
         env:
-          WARAQA_ARCH: universal2
+          WARAQA_ARCH: ${{ matrix.arch }}
         run: |
           exec > >(tee step.log) 2>&1
           curl -fsSL -o "$RUNNER_TEMP/python.pkg" https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg
@@ -76,7 +77,7 @@ jobs:
           pip install --prefer-binary "..[web]" "pyinstaller>=6.11,<7"
           python fuse_arm64.py "$RUNNER_TEMP/arm64"
           pyinstaller --noconfirm waraqa-backend.spec --distpath build --workpath build/work
-          python fuse_arm64.py --check build/waraqa-backend
+          python fuse_arm64.py --check build/waraqa-backend ${{ matrix.halves }}
       - name: Build the OCR server
         if: runner.os != 'macOS'
         run: |
@@ -92,13 +93,14 @@ jobs:
           npm ci
           version=$(python -c "import waraqa; print(waraqa.__version__)")
           npm run dist -- ${{ matrix.options }} -c.extraMetadata.version="$version"
-      - name: Check that the app has both halves and a valid signature
+      - name: Check the Mac app: what it is built for, and its signature
         if: runner.os == 'macOS'
         run: |
           exec > >(tee step.log) 2>&1
-          python fuse_arm64.py --check dist/mac-universal/Waraqa.app
-          codesign --verify --deep --strict --verbose=2 --all-architectures dist/mac-universal/Waraqa.app
+          python fuse_arm64.py --check "${{ matrix.bundle }}" ${{ matrix.halves }}
+          codesign --verify --deep --strict --verbose=2 --all-architectures "${{ matrix.bundle }}"
       - name: Read a real scan with the packaged server
+        if: matrix.app
         env:
           PYTHONIOENCODING: utf-8
         timeout-minutes: 15
@@ -106,6 +108,7 @@ jobs:
           exec > >(tee step.log) 2>&1
           python -u smoke_backend.py "${{ matrix.resources }}/backend/waraqa-backend${{ runner.os == 'Windows' && '.exe' || '' }}" "${{ matrix.resources }}/models"
       - name: Open the packaged app
+        if: matrix.app
         timeout-minutes: 5
         run: |
           run=()
@@ -126,6 +129,45 @@ jobs:
             desktop/dist/*.deb
           compression-level: 0
           if-no-files-found: error
+
+  apple-silicon:
+    # The real test of the Mac apps, when GitHub has a machine for it. Nothing waits for it.
+    needs: build
+    if: ${{ !cancelled() }}
+    continue-on-error: true
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Waraqa-mac-*
+          merge-multiple: true
+          path: installers
+      - name: Read a real scan with each app, from its disk image
+        timeout-minutes: 30
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          exec > >(tee step.log) 2>&1
+          uname -m
+          pip install pillow
+          for image in installers/*.dmg; do
+            echo "== $image"
+            hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/disk" "$image"
+            rm -rf "$RUNNER_TEMP/Waraqa.app"
+            cp -R "$RUNNER_TEMP/disk/Waraqa.app" "$RUNNER_TEMP/"
+            hdiutil detach "$RUNNER_TEMP/disk"
+            app="$RUNNER_TEMP/Waraqa.app/Contents"
+            python -u desktop/smoke_backend.py "$app/Resources/backend/waraqa-backend" "$app/Resources/models"
+            "$app/MacOS/Waraqa" --smoke-test 2>&1 | tee app.log
+            grep "smoke test passed" app.log
+          done
+      - name: Show the end of the test on the run page
+        if: ${{ !cancelled() }}
+        run: python -c "import pathlib; t = pathlib.Path('step.log').read_bytes().decode('utf-8', 'replace')[-3500:]; print(('::notice::' + t.replace('%', '%25').replace('\r', '').replace('\n', '%0A')).encode('ascii', 'replace').decode())"
 
   publish:
     # Also when a build is missing: re-running the failed jobs adds it to the release.
