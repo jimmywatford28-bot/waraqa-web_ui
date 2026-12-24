@@ -43,7 +43,7 @@ def post_images(content, settings):
     return call("/api/jobs", b"".join(parts), f"multipart/form-data; boundary={mark}")
 
 
-def main(backend, models):
+def main(backend, models, offline=""):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         scan = Path(folder) / "scan.png"
         page = Image.open(Path(__file__).parents[1] / "assets" / "example.png").convert("RGB").crop((40, 70, 570, 405))
@@ -96,6 +96,9 @@ def main(backend, models):
             call(f"/api/jobs/{book}/export", b'{"page_breaks": true}')
             assert wait(book)["status"] == "complete"
             print("project: the results have the folders of the input")
+            if offline == "--offline":
+                print("backend smoke test passed, without the download")
+                return
             # Downloading still has to work, for people who choose an empty models folder.
             empty = Path(folder) / "models"
             empty.mkdir()

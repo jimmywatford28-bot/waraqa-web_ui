@@ -38,9 +38,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # GitHub sometimes has no free arm64 Mac and cancels the job after 15 minutes: re-run the failed jobs.
-          - {name: mac-arm64, os: macos-15, app: dist/mac-arm64/Waraqa.app/Contents/MacOS/Waraqa, resources: dist/mac-arm64/Waraqa.app/Contents/Resources}
-          - {name: mac-x64, os: macos-15-intel, app: dist/mac/Waraqa.app/Contents/MacOS/Waraqa, resources: dist/mac/Waraqa.app/Contents/Resources}
+          # For Intel and Apple silicon. Built on an Intel Mac, as GitHub rarely has a free arm64 one.
+          - {name: mac-universal, os: macos-15-intel, app: dist/mac-universal/Waraqa.app/Contents/MacOS/Waraqa, resources: dist/mac-universal/Waraqa.app/Contents/Resources, options: --universal}
           - {name: windows-x64, os: windows-2022, app: dist/win-unpacked/Waraqa.exe, resources: dist/win-unpacked/resources}
           - {name: linux-x64, os: ubuntu-22.04, app: dist/linux-unpacked/waraqa, resources: dist/linux-unpacked/resources}
     name: ${{ matrix.name }}
@@ -63,7 +62,23 @@ jobs:
         with:
           name: models
           path: desktop/build/models
+      - name: Build the OCR server for both kinds of Mac
+        if: runner.os == 'macOS'
+        env:
+          WARAQA_ARCH: universal2
+        run: |
+          exec > >(tee step.log) 2>&1
+          curl -fsSL -o "$RUNNER_TEMP/python.pkg" https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg
+          sudo installer -pkg "$RUNNER_TEMP/python.pkg" -target /
+          /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12 -m venv "$RUNNER_TEMP/venv"
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          pip install --prefer-binary "..[web]" "pyinstaller>=6.11,<7"
+          python fuse_arm64.py "$RUNNER_TEMP/arm64"
+          pyinstaller --noconfirm waraqa-backend.spec --distpath build --workpath build/work
+          python fuse_arm64.py --check build/waraqa-backend
       - name: Build the OCR server
+        if: runner.os != 'macOS'
         run: |
           exec > >(tee step.log) 2>&1
           pip install --prefer-binary "..[web]" "pyinstaller>=6.11,<7"
@@ -75,7 +90,13 @@ jobs:
           exec > >(tee step.log) 2>&1
           npm ci
           version=$(python -c "import waraqa; print(waraqa.__version__)")
-          npm run dist -- -c.extraMetadata.version="$version"
+          npm run dist -- ${{ matrix.options }} -c.extraMetadata.version="$version"
+      - name: Check that the app has both halves and a valid signature
+        if: runner.os == 'macOS'
+        run: |
+          exec > >(tee step.log) 2>&1
+          python fuse_arm64.py --check dist/mac-universal/Waraqa.app
+          codesign --verify --deep --strict --verbose=2 --all-architectures dist/mac-universal/Waraqa.app
       - name: Read a real scan with the packaged server
         env:
           PYTHONIOENCODING: utf-8
@@ -106,7 +127,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    # Also when a build is missing (see mac-arm64): re-running the failed jobs adds it to the release.
+    # Also when a build is missing: re-running the failed jobs adds it to the release.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/desktop-v') }}
     needs: build
     runs-on: ubuntu-latest

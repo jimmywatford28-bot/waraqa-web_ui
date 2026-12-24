@@ -58,7 +58,9 @@
         "zip"
       ],
       "category": "public.app-category.productivity",
-      "identity": "-", "minimumSystemVersion": "15.0",
+      "identity": "-",
+      "minimumSystemVersion": "15.0",
+      "x64ArchFiles": "Contents/Resources/backend/_internal/cv2/.dylibs/*",
       "hardenedRuntime": false,
       "gatekeeperAssess": false
     },
