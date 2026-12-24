@@ -39,7 +39,7 @@ jobs:
       matrix:
         include:
           # Both are built on an Intel Mac, as GitHub rarely has a free arm64 one. It cannot run the arm64 half.
-          - {name: mac-universal, os: macos-15-intel, bundle: dist/mac-universal/Waraqa.app, app: dist/mac-universal/Waraqa.app/Contents/MacOS/Waraqa, resources: dist/mac-universal/Waraqa.app/Contents/Resources, options: --universal, arch: universal2, halves: x86_64 arm64}
+          - {name: mac-universal, os: macos-26-intel, bundle: dist/mac-universal/Waraqa.app, app: dist/mac-universal/Waraqa.app/Contents/MacOS/Waraqa, resources: dist/mac-universal/Waraqa.app/Contents/Resources, options: --universal, arch: universal2, halves: x86_64 arm64}
           - {name: mac-arm64, os: macos-26-intel, bundle: dist/mac-arm64/Waraqa.app, options: --arm64, arch: arm64, halves: arm64}
           - {name: windows-x64, os: windows-2022, app: dist/win-unpacked/Waraqa.exe, resources: dist/win-unpacked/resources}
           - {name: linux-x64, os: ubuntu-22.04, app: dist/linux-unpacked/waraqa, resources: dist/linux-unpacked/resources}
@@ -119,6 +119,8 @@ jobs:
         if: failure()
         run: python -c "import pathlib; t = pathlib.Path('step.log').read_bytes().decode('utf-8', 'replace')[-3500:]; print(('::error::' + t.replace('%', '%25').replace('\r', '').replace('\n', '%0A')).encode('ascii', 'replace').decode())"
       - uses: actions/upload-artifact@v4
+        id: upload
+        continue-on-error: true  # a network failure would lose a build that is hard to get on a Mac
         with:
           name: Waraqa-${{ matrix.name }}
           path: |
@@ -128,6 +130,20 @@ jobs:
             desktop/dist/*.AppImage
             desktop/dist/*.deb
           compression-level: 0
+          if-no-files-found: error
+      - name: Upload again if that failed
+        if: steps.upload.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Waraqa-${{ matrix.name }}
+          path: |
+            desktop/dist/*.dmg
+            desktop/dist/*.exe
+            desktop/dist/*.zip
+            desktop/dist/*.AppImage
+            desktop/dist/*.deb
+          compression-level: 0
+          overwrite: true
           if-no-files-found: error
 
   apple-silicon:
